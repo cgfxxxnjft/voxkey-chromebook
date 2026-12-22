@@ -1,7 +1,7 @@
 {
   "configVersion": 1,
   "latestExtensionVersion": "1.1.0",
-  "downloadUrl": "https://github.com/cgfxxxnjft/voxkey-chromebook/releases/latest/download/voxkey-chromebook.zip",
+  "downloadUrl": "https://github.com/cgfxxxnjft/voxkey-chromebook/archive/refs/heads/main.zip",
   "groqWhisperModels": [
     "whisper-large-v3-turbo",
     "whisper-large-v3"

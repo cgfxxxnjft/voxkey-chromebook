@@ -75,7 +75,7 @@ const BRAIN_CONFIG_URL = 'https://raw.githubusercontent.com/cgfxxxnjft/voxkey-ch
 const DEFAULT_BRAIN_CONFIG = {
   configVersion: 1,
   latestExtensionVersion: chrome.runtime.getManifest().version,
-  downloadUrl: 'https://github.com/cgfxxxnjft/voxkey-chromebook/releases/latest/download/voxkey-chromebook.zip',
+  downloadUrl: 'https://github.com/cgfxxxnjft/voxkey-chromebook/archive/refs/heads/main.zip',
   groqWhisperModels: ['whisper-large-v3-turbo', 'whisper-large-v3'],
   groqChatModels: [
     { id: 'openai/gpt-oss-20b', extra: { reasoning_effort: 'low', include_reasoning: false } },
