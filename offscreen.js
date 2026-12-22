@@ -1,20 +1,32 @@
 /**
- * VoxKey AI — Offscreen Audio & Speech Capture Engine (MV3)
+ * VoxKey AI v2.0 — Bulletproof Offscreen Audio & Dual-Stream Speech Engine (MV3)
  * Handles:
- *  1. 'browser'  -> Zero-account Chrome Web Speech API (live interim + top 4 alternatives)
- *  2. 'groq'     -> 16kHz mono PCM AudioWorklet + Smart VAD + clean WAV upload via background
+ *  1. 'browser'  -> Zero-key Chrome Web Speech API (live interim + top 4 alternatives)
+ *  2. 'groq'     -> Dual-Stream:
+ *                   - Primary: 16kHz mono PCM AudioWorklet + Pre-Speech Ring + Smart VAD -> instant Groq Whisper
+ *                   - Live Preview: Best-effort real-time interim ticker on top bar (NEVER inserts duplicates, NEVER kills Whisper)
  *  3. 'deepgram' -> 16kHz mono linear16 PCM live WebSocket to Deepgram Nova-3 with Keyterm Prompting
+ *
+ * Reliability locks:
+ *  - Every start gets a monotonic `runId` so stale async callbacks from old runs are 100% ignored.
+ *  - 30-second total silence auto-sleep prevents ghost background recording forever.
+ *  - Live `UPDATE_LIVE_CONFIG` lets user toggle Fast (1.1s) / Balanced (1.8s) / Manual mid-recording!
  */
 (() => {
   'use strict';
 
   let activeMode = null; // 'browser' | 'groq' | 'deepgram' | null
+  let currentRunId = 0;
   let isStopping = false;
   let currentConfig = null;
+  let liveSilenceLimitMs = 1100;
 
-  // Browser SpeechRecognition state
+  // Browser SpeechRecognition (used as main in 'browser' mode OR preview-only in 'groq' mode)
   let recognition = null;
   let browserRestartTimer = null;
+  let browserIdleTimer = null;
+  let previewSessionText = '';
+  let previewLatestCombined = '';
 
   // Web Audio capture state (Groq + Deepgram)
   let mediaStream = null;
@@ -29,7 +41,7 @@
   let speechDetected = false;
   let silenceMs = 0;
   let speechMs = 0;
-  let levelEmitTick = 0;
+  let idleSilenceMs = 0; // total silence while waiting for speech -> 30s auto-sleep!
 
   // Deepgram WebSocket state
   let dgSocket = null;
@@ -41,17 +53,17 @@
         target: 'background',
         source: 'offscreen',
         type,
+        runId: currentRunId,
         ...payload
       }).catch(() => {});
     } catch (_) {}
   }
 
-  // Encode Int16 PCM arrays into a clean 16kHz 16-bit mono WAV Blob
+  // Encode Int16 PCM arrays into a clean 16kHz 16-bit mono WAV Uint8Array
   function encodeWav16k(chunks) {
     let totalLen = 0;
     for (const c of chunks) totalLen += c.length;
 
-    // Trim excess leading/trailing silence (keep 250ms padding = 4000 samples)
     const flat = new Int16Array(totalLen);
     let offset = 0;
     for (const c of chunks) {
@@ -59,21 +71,20 @@
       offset += c.length;
     }
 
-    const ampThreshold = 320; // ~1% full scale
+    const ampThreshold = 340;
     let startIdx = 0;
     while (startIdx < flat.length && Math.abs(flat[startIdx]) < ampThreshold) startIdx++;
     let endIdx = flat.length - 1;
     while (endIdx > startIdx && Math.abs(flat[endIdx]) < ampThreshold) endIdx--;
 
-    if (endIdx <= startIdx) return null; // pure silence
+    if (endIdx <= startIdx) return null;
 
-    const pad = 4000; // 0.25s
+    const pad = 4000; // 250ms padding
     const sliceStart = Math.max(0, startIdx - pad);
     const sliceEnd = Math.min(flat.length, endIdx + pad);
     const trimmed = flat.subarray(sliceStart, sliceEnd);
 
-    // Require at least 0.30s of trimmed audio (4800 samples)
-    if (trimmed.length < 4800) return null;
+    if (trimmed.length < 4400) return null; // < 275ms of trimmed audio
 
     const dataSize = trimmed.length * 2;
     const buffer = new ArrayBuffer(44 + dataSize);
@@ -87,19 +98,17 @@
     view.setUint32(4, 36 + dataSize, true);
     writeStr(8, 'WAVE');
     writeStr(12, 'fmt ');
-    view.setUint32(16, 16, true); // PCM chunk size
-    view.setUint16(20, 1, true);  // PCM format
-    view.setUint16(22, 1, true);  // mono
-    view.setUint32(24, 16000, true); // sample rate
-    view.setUint32(28, 32000, true); // byte rate (16000 * 1 * 2)
-    view.setUint16(32, 2, true);  // block align
-    view.setUint16(34, 16, true); // bits per sample
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, 16000, true);
+    view.setUint32(28, 32000, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
     writeStr(36, 'data');
     view.setUint32(40, dataSize, true);
 
-    const outBytes = new Uint8Array(buffer, 44);
-    outBytes.set(new Uint8Array(trimmed.buffer, trimmed.byteOffset, trimmed.byteLength));
-
+    new Uint8Array(buffer, 44).set(new Uint8Array(trimmed.buffer, trimmed.byteOffset, trimmed.byteLength));
     return new Uint8Array(buffer);
   }
 
@@ -112,38 +121,46 @@
     return btoa(binary);
   }
 
-  async function stopAudioPipeline() {
+  function stopRecognitionOnly() {
     if (browserRestartTimer) {
       clearTimeout(browserRestartTimer);
       browserRestartTimer = null;
     }
+    if (browserIdleTimer) {
+      clearTimeout(browserIdleTimer);
+      browserIdleTimer = null;
+    }
     if (recognition) {
       try {
+        recognition.onstart = null;
         recognition.onend = null;
         recognition.onerror = null;
         recognition.onresult = null;
-        recognition.stop();
+        recognition.abort ? recognition.abort() : recognition.stop();
       } catch (_) {}
       recognition = null;
     }
+    previewSessionText = '';
+    previewLatestCombined = '';
+  }
+
+  async function stopAudioPipeline() {
+    stopRecognitionOnly();
 
     if (dgKeepAliveTimer) {
       clearInterval(dgKeepAliveTimer);
       dgKeepAliveTimer = null;
     }
     if (dgSocket) {
+      const sock = dgSocket;
+      dgSocket = null;
       try {
-        if (dgSocket.readyState === WebSocket.OPEN) {
-          dgSocket.send(JSON.stringify({ type: 'Finalize' }));
-          dgSocket.send(JSON.stringify({ type: 'CloseStream' }));
+        if (sock.readyState === WebSocket.OPEN) {
+          sock.send(JSON.stringify({ type: 'Finalize' }));
+          sock.send(JSON.stringify({ type: 'CloseStream' }));
         }
-        setTimeout(() => {
-          try { if (dgSocket) dgSocket.close(); } catch (_) {}
-          dgSocket = null;
-        }, 350);
-      } catch (_) {
-        dgSocket = null;
-      }
+        setTimeout(() => { try { sock.close(); } catch (_) {} }, 250);
+      } catch (_) {}
     }
 
     if (workletNode) {
@@ -162,14 +179,16 @@
       silentGain = null;
     }
     if (audioContext) {
-      try { await audioContext.close(); } catch (_) {}
+      const ctx = audioContext;
       audioContext = null;
+      try { await ctx.close(); } catch (_) {}
     }
     if (mediaStream) {
-      try {
-        for (const track of mediaStream.getTracks()) track.stop();
-      } catch (_) {}
+      const stream = mediaStream;
       mediaStream = null;
+      try {
+        for (const track of stream.getTracks()) track.stop();
+      } catch (_) {}
     }
 
     pcmChunks = [];
@@ -177,11 +196,12 @@
     speechDetected = false;
     silenceMs = 0;
     speechMs = 0;
+    idleSilenceMs = 0;
     activeMode = null;
   }
 
-  async function initPcmCapture(onPcmChunk) {
-    mediaStream = await navigator.mediaDevices.getUserMedia({
+  async function initPcmCapture(runId, onPcmChunk) {
+    const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         echoCancellation: true,
         noiseSuppression: true,
@@ -189,6 +209,12 @@
         channelCount: 1
       }
     });
+
+    if (runId !== currentRunId || isStopping) {
+      for (const t of stream.getTracks()) t.stop();
+      return false;
+    }
+    mediaStream = stream;
 
     audioContext = new AudioContext();
     if (audioContext.state === 'suspended') {
@@ -198,34 +224,116 @@
     const workletUrl = chrome.runtime.getURL('pcm-worklet.js');
     await audioContext.audioWorklet.addModule(workletUrl);
 
+    if (runId !== currentRunId || isStopping) {
+      await stopAudioPipeline();
+      return false;
+    }
+
     sourceNode = audioContext.createMediaStreamSource(mediaStream);
     workletNode = new AudioWorkletNode(audioContext, 'voxkey-pcm-processor');
     silentGain = audioContext.createGain();
     silentGain.gain.value = 0;
 
     workletNode.port.onmessage = (event) => {
-      if (!event.data || event.data.type !== 'pcm') return;
+      if (runId !== currentRunId || !event.data || event.data.type !== 'pcm') return;
       onPcmChunk(new Int16Array(event.data.buffer), event.data.rms);
     };
 
     sourceNode.connect(workletNode);
     workletNode.connect(silentGain);
     silentGain.connect(audioContext.destination);
+    return true;
+  }
+
+  // ==================== OPTIONAL BEST-EFFORT LIVE PREVIEW TICKER (FOR GROQ DUAL-STREAM) ====================
+  // Shows real-time words on VoxKey's top bar while you speak so there is ZERO staring at a blank bar!
+  // Strictly preview-only: NEVER commits text to the page, and silently turns itself off if mic contention occurs.
+  function startGroqLivePreview(runId, config) {
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRec) return;
+
+    previewSessionText = '';
+
+    const launchPreview = () => {
+      if (runId !== currentRunId || isStopping || activeMode !== 'groq') return;
+      try {
+        const rec = new SpeechRec();
+        rec.continuous = true;
+        rec.interimResults = true;
+        rec.maxAlternatives = 1;
+        rec.lang = config.speechLang || 'en-US';
+
+        rec.onresult = (event) => {
+          if (runId !== currentRunId || activeMode !== 'groq') return;
+          let interim = '';
+          let addedFinal = '';
+          for (let i = event.resultIndex; i < event.results.length; i++) {
+            const res = event.results[i];
+            const txt = (res[0] && res[0].transcript) ? res[0].transcript.trim() : '';
+            if (!txt) continue;
+            if (res.isFinal) addedFinal += (addedFinal ? ' ' : '') + txt;
+            else interim += (interim ? ' ' : '') + txt;
+          }
+          if (addedFinal) {
+            previewSessionText = (previewSessionText ? previewSessionText + ' ' : '') + addedFinal;
+            if (previewSessionText.length > 220) previewSessionText = previewSessionText.slice(-220);
+          }
+          const combined = (previewSessionText + (interim ? ' ' + interim : '')).trim();
+          if (combined) {
+            previewLatestCombined = combined;
+            emit('VOICE_INTERIM', { text: combined, engine: 'groq' });
+          }
+        };
+
+        rec.onerror = (ev) => {
+          // If hardware refuses dual mic access or network hiccups, silently stop preview ONLY (Whisper keeps working!)
+          const err = ev && ev.error;
+          if (err === 'audio-capture' || err === 'not-allowed' || err === 'service-not-allowed') {
+            stopRecognitionOnly();
+          }
+        };
+
+        rec.onend = () => {
+          if (runId === currentRunId && !isStopping && activeMode === 'groq' && recognition === rec) {
+            browserRestartTimer = setTimeout(launchPreview, 250);
+          }
+        };
+
+        recognition = rec;
+        rec.start();
+      } catch (_) {
+        stopRecognitionOnly();
+      }
+    };
+
+    launchPreview();
   }
 
   // ==================== ENGINE 1: ZERO-KEY BROWSER LIVE SPEECH ====================
-  function startBrowserEngine(config) {
+  function startBrowserEngine(runId, config) {
     const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechRec) {
-      emit('VOICE_ERROR', { code: 'unsupported', message: 'Built-in browser speech is not available here. Add a free Groq key for Whisper AI!' });
-      return;
+      emit('VOICE_ERROR', { code: 'unsupported', message: 'Built-in browser speech is unavailable here.' });
+      return false;
     }
 
     activeMode = 'browser';
     isStopping = false;
 
+    const resetBrowserIdle = () => {
+      if (browserIdleTimer) clearTimeout(browserIdleTimer);
+      browserIdleTimer = setTimeout(() => {
+        if (runId === currentRunId && !isStopping && activeMode === 'browser') {
+          isStopping = true;
+          stopAudioPipeline().then(() => {
+            emit('VOICE_STATE', { state: 'idle', engine: 'browser', reason: 'auto_sleep' });
+          });
+        }
+      }, 35000);
+    };
+
     const launch = () => {
-      if (isStopping || activeMode !== 'browser') return;
+      if (runId !== currentRunId || isStopping || activeMode !== 'browser') return;
       const rec = new SpeechRec();
       rec.continuous = true;
       rec.interimResults = true;
@@ -233,10 +341,14 @@
       rec.lang = config.speechLang || 'en-US';
 
       rec.onstart = () => {
+        if (runId !== currentRunId) return;
+        resetBrowserIdle();
         emit('VOICE_STATE', { state: 'listening', engine: 'browser' });
       };
 
       rec.onresult = (event) => {
+        if (runId !== currentRunId) return;
+        resetBrowserIdle();
         let interim = '';
         for (let i = event.resultIndex; i < event.results.length; i++) {
           const res = event.results[i];
@@ -261,6 +373,7 @@
       };
 
       rec.onerror = (event) => {
+        if (runId !== currentRunId) return;
         const err = event.error || 'unknown';
         if (err === 'not-allowed' || err === 'service-not-allowed') {
           isStopping = true;
@@ -268,16 +381,14 @@
           emit('MIC_PERMISSION_REQUIRED', {});
           return;
         }
-        if (err === 'no-speech' || err === 'aborted') {
-          return; // normal pause, onend will gently restart if not stopping
-        }
+        if (err === 'no-speech' || err === 'aborted') return;
         emit('VOICE_ERROR', { code: err, message: `Browser mic error: ${err}` });
       };
 
       rec.onend = () => {
-        if (!isStopping && activeMode === 'browser') {
+        if (runId === currentRunId && !isStopping && activeMode === 'browser') {
           browserRestartTimer = setTimeout(launch, 180);
-        } else {
+        } else if (runId === currentRunId) {
           emit('VOICE_STATE', { state: 'idle', engine: 'browser' });
         }
       };
@@ -291,10 +402,11 @@
     };
 
     launch();
+    return true;
   }
 
-  // ==================== ENGINE 2: GROQ WHISPER TURBO + SMART VAD ====================
-  async function startGroqEngine(config) {
+  // ==================== ENGINE 2: GROQ WHISPER TURBO DUAL-STREAM + SMART VAD ====================
+  async function startGroqEngine(runId, config) {
     activeMode = 'groq';
     isStopping = false;
     pcmChunks = [];
@@ -302,17 +414,17 @@
     speechDetected = false;
     silenceMs = 0;
     speechMs = 0;
+    idleSilenceMs = 0;
+    liveSilenceLimitMs = Math.max(0, Number(config.autoStopSilenceSec ?? 1.1) * 1000);
 
-    const silenceLimitMs = Math.max(0, Number(config.autoStopSilenceSec ?? 1.1) * 1000);
-    const maxChunkSamples = 16000 * 45; // safety cap 45 seconds per utterance
-    const vadThreshold = 0.022; // rejects fan hum / quiet room noise cleanly
-    const preSpeechRing = []; // keeps only last 400ms before speech starts (zero dead-air upload!)
+    const maxChunkSamples = 16000 * 45; // 45s max per utterance
+    const vadThreshold = 0.022;
+    const preSpeechRing = []; // 400ms pre-speech lead-in
 
     try {
-      await initPcmCapture((int16Chunk, rms) => {
-        if (activeMode !== 'groq') return;
+      const ok = await initPcmCapture(runId, (int16Chunk, rms) => {
+        if (runId !== currentRunId || activeMode !== 'groq') return;
 
-        levelEmitTick++;
         emit('VOICE_LEVEL', { level: Math.min(1, rms * 7.5) });
 
         if (!speechDetected) {
@@ -322,12 +434,22 @@
           if (rms >= vadThreshold) {
             speechDetected = true;
             silenceMs = 0;
+            idleSilenceMs = 0;
             speechMs = 100;
             for (const c of preSpeechRing) {
               pcmChunks.push(c);
               totalPcmSamples += c.length;
             }
             preSpeechRing.length = 0;
+          } else {
+            // Auto-sleep mic after 30s of total silence so it NEVER ghost-records in background!
+            idleSilenceMs += 100;
+            if (idleSilenceMs >= 30000) {
+              isStopping = true;
+              stopAudioPipeline().then(() => {
+                emit('VOICE_STATE', { state: 'idle', engine: 'groq', reason: 'auto_sleep' });
+              });
+            }
           }
           return;
         }
@@ -342,34 +464,59 @@
           silenceMs += 100;
         }
 
-        // Auto-flush utterance on snappy pause (default 1.1s!) or 45s safety cap
-        const hitAutoPause = silenceLimitMs > 0 && speechMs >= 300 && silenceMs >= silenceLimitMs;
+        // Auto-flush utterance on snappy pause (live-updatable!), 45s safety cap, or 25s dead-silence auto-sleep in Manual mode
+        const hitAutoPause = liveSilenceLimitMs > 0 && speechMs >= 300 && silenceMs >= liveSilenceLimitMs;
         const hitMaxLen = totalPcmSamples >= maxChunkSamples;
+        const hitManualAutoSleep = liveSilenceLimitMs === 0 && silenceMs >= 25000;
+
+        if (hitManualAutoSleep) {
+          isStopping = true;
+          const dispatched = flushGroqBuffer(true);
+          stopAudioPipeline().then(() => {
+            if (!dispatched) {
+              emit('VOICE_STATE', { state: 'idle', engine: 'groq', reason: 'auto_sleep' });
+            }
+          });
+          return;
+        }
 
         if (hitAutoPause || hitMaxLen) {
           flushGroqBuffer(false);
         }
       });
 
+      if (!ok || runId !== currentRunId) return false;
+
+      // Start optional real-time live preview ticker for the top bar!
+      startGroqLivePreview(runId, config);
+
       emit('VOICE_STATE', { state: 'listening', engine: 'groq' });
+      return true;
     } catch (err) {
+      if (runId !== currentRunId) return false;
       await stopAudioPipeline();
       if (err && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError')) {
         emit('MIC_PERMISSION_REQUIRED', {});
       } else {
         emit('VOICE_ERROR', { code: 'mic_error', message: `Microphone error: ${err.message || err}` });
       }
+      return false;
     }
   }
 
   function flushGroqBuffer(andStop) {
     const chunksToSend = pcmChunks;
     const hadRealSpeech = speechDetected && speechMs >= 250;
+    const previewSnapshot = (previewLatestCombined || previewSessionText).trim();
     pcmChunks = [];
     totalPcmSamples = 0;
     speechDetected = false;
     silenceMs = 0;
     speechMs = 0;
+    idleSilenceMs = 0;
+    previewSessionText = '';
+    previewLatestCombined = '';
+    emit('VOICE_INTERIM', { text: '', engine: 'groq' });
 
     if (hadRealSpeech && chunksToSend.length > 0) {
       const wavBytes = encodeWav16k(chunksToSend);
@@ -378,6 +525,7 @@
         emit('VOICE_AUDIO_WAV', {
           engine: 'groq',
           wavBase64: uint8ToBase64(wavBytes),
+          previewFallback: previewSnapshot,
           keepListening: !andStop
         });
         return true;
@@ -390,11 +538,11 @@
   }
 
   // ==================== ENGINE 3: DEEPGRAM NOVA-3 LIVE STREAMING ====================
-  async function startDeepgramEngine(config) {
+  async function startDeepgramEngine(runId, config) {
     const key = (config.deepgramApiKey || '').trim();
     if (!key) {
       emit('VOICE_ERROR', { code: 'no_key', message: 'Deepgram API key is empty. Paste it in VoxKey Settings.' });
-      return;
+      return false;
     }
 
     activeMode = 'deepgram';
@@ -408,11 +556,10 @@
     params.set('smart_format', 'true');
     params.set('punctuate', 'true');
     params.set('interim_results', 'true');
-    params.set('endpointing', '900');
-    params.set('utterance_end_ms', '1400');
+    params.set('endpointing', '850');
+    params.set('utterance_end_ms', '1300');
     params.set('language', config.eslRescueEnabled ? 'multi' : 'en');
 
-    // Feed up to 50 Personal Word Bank keyterms directly into Nova-3!
     const words = (config.personalWords || []).slice(0, 50);
     for (const w of words) {
       const clean = String(w || '').trim();
@@ -427,35 +574,29 @@
 
       await new Promise((resolve, reject) => {
         const timeout = setTimeout(() => reject(new Error('Deepgram connection timed out')), 8000);
-        dgSocket.onopen = () => {
-          clearTimeout(timeout);
-          resolve();
-        };
-        dgSocket.onerror = () => {
-          clearTimeout(timeout);
-          reject(new Error('Could not connect to Deepgram (check your Deepgram API key)'));
-        };
+        dgSocket.onopen = () => { clearTimeout(timeout); resolve(); };
+        dgSocket.onerror = () => { clearTimeout(timeout); reject(new Error('Could not connect to Deepgram (check your API key)')); };
       });
 
+      if (runId !== currentRunId || isStopping) {
+        await stopAudioPipeline();
+        return false;
+      }
+
       dgSocket.onmessage = (event) => {
+        if (runId !== currentRunId) return;
         try {
           const data = JSON.parse(event.data);
           if (data.type === 'Results' && data.channel && data.channel.alternatives && data.channel.alternatives[0]) {
             const alt = data.channel.alternatives[0];
             const transcript = (alt.transcript || '').trim();
             if (!transcript) return;
-
             if (data.is_final) {
               emit('VOICE_INTERIM', { text: '', engine: 'deepgram' });
               const lowConfWords = (alt.words || [])
                 .filter(w => typeof w.confidence === 'number' && w.confidence < 0.78)
                 .map(w => w.punctuated_word || w.word);
-              emit('VOICE_RAW_FINAL', {
-                engine: 'deepgram',
-                text: transcript,
-                alternatives: [],
-                lowConfWords
-              });
+              emit('VOICE_RAW_FINAL', { engine: 'deepgram', text: transcript, alternatives: [], lowConfWords });
             } else {
               emit('VOICE_INTERIM', { text: transcript, engine: 'deepgram' });
             }
@@ -464,7 +605,7 @@
       };
 
       dgSocket.onclose = (ev) => {
-        if (!isStopping && activeMode === 'deepgram') {
+        if (runId === currentRunId && !isStopping && activeMode === 'deepgram') {
           stopAudioPipeline();
           emit('VOICE_STATE', { state: 'idle', engine: 'deepgram' });
           if (ev.code !== 1000) {
@@ -479,22 +620,26 @@
         }
       }, 5000);
 
-      await initPcmCapture((int16Chunk, rms) => {
-        if (activeMode !== 'deepgram') return;
+      const ok = await initPcmCapture(runId, (int16Chunk, rms) => {
+        if (runId !== currentRunId || activeMode !== 'deepgram') return;
         emit('VOICE_LEVEL', { level: Math.min(1, rms * 7.5) });
         if (dgSocket && dgSocket.readyState === WebSocket.OPEN) {
           dgSocket.send(int16Chunk.buffer);
         }
       });
 
+      if (!ok || runId !== currentRunId) return false;
       emit('VOICE_STATE', { state: 'listening', engine: 'deepgram' });
+      return true;
     } catch (err) {
+      if (runId !== currentRunId) return false;
       await stopAudioPipeline();
       if (err && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError')) {
         emit('MIC_PERMISSION_REQUIRED', {});
       } else {
         emit('VOICE_ERROR', { code: 'deepgram_error', message: String(err.message || err) });
       }
+      return false;
     }
   }
 
@@ -503,33 +648,50 @@
 
     if (msg.type === 'START_VOICE') {
       currentConfig = msg.config || {};
+      const runId = ++currentRunId;
+      isStopping = false;
       (async () => {
         await stopAudioPipeline();
-        const engine = currentConfig.resolvedEngine || 'browser';
-        if (engine === 'groq') {
-          await startGroqEngine(currentConfig);
-        } else if (engine === 'deepgram') {
-          await startDeepgramEngine(currentConfig);
-        } else {
-          startBrowserEngine(currentConfig);
+        if (runId !== currentRunId) {
+          sendResponse({ ok: false, stale: true });
+          return;
         }
-        sendResponse({ ok: true });
+        const engine = currentConfig.resolvedEngine || 'browser';
+        let started = false;
+        if (engine === 'groq') {
+          started = await startGroqEngine(runId, currentConfig);
+        } else if (engine === 'deepgram') {
+          started = await startDeepgramEngine(runId, currentConfig);
+        } else {
+          started = startBrowserEngine(runId, currentConfig);
+        }
+        sendResponse({ ok: Boolean(started), runId });
       })();
       return true;
     }
 
+    if (msg.type === 'UPDATE_LIVE_CONFIG') {
+      if (typeof msg.autoStopSilenceSec === 'number') {
+        liveSilenceLimitMs = Math.max(0, msg.autoStopSilenceSec * 1000);
+      }
+      sendResponse({ ok: true });
+      return false;
+    }
+
     if (msg.type === 'STOP_VOICE') {
       isStopping = true;
+      currentRunId++;
+      const discard = Boolean(msg.discard);
       (async () => {
         let dispatchedGroq = false;
-        if (activeMode === 'groq') {
+        if (activeMode === 'groq' && !discard) {
           dispatchedGroq = flushGroqBuffer(true);
         }
         await stopAudioPipeline();
         if (!dispatchedGroq) {
           emit('VOICE_STATE', { state: 'idle' });
         }
-        sendResponse({ ok: true });
+        sendResponse({ ok: true, dispatchedGroq });
       })();
       return true;
     }

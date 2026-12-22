@@ -23,9 +23,12 @@
   let interimText = '';
   let lastDictatedText = '';
   let lastDictatedRaw = '';
+  let lastCommitId = null;
   let lastSuggestions = [];
   let statusBanner = '';
   let statusBannerTimer = null;
+  let processingWatchdog = null;
+  let isVoxKeyInjecting = false;
 
   // Focus & Undo tracking
   let lastEditable = null;
@@ -128,6 +131,30 @@
   document.addEventListener('selectionchange', syncLiveCaret, true);
   document.addEventListener('mouseup', syncLiveCaret, true);
   document.addEventListener('keyup', syncLiveCaret, true);
+
+  // ANTI-DUPLICATE GUARD: If ChromeOS Accessibility Keyboard or another dictation tool types a burst
+  // into the text box while VoxKey is listening in the background, immediately pause & discard VoxKey!
+  document.addEventListener('input', (e) => {
+    if (isVoxKeyInjecting || voiceState !== 'listening') return;
+    const target = findDeepEditable(e);
+    if (!target) return;
+    const isExternalVoiceBurst =
+      e.inputType === 'insertCompositionText' ||
+      e.inputType === 'insertFromComposition' ||
+      (typeof e.data === 'string' && e.data.trim().length >= 6);
+    if (isExternalVoiceBurst) {
+      setVoiceUI('idle');
+      sendBg({ type: 'STOP_VOICE', discard: true });
+      showStatus('Paused VoxKey mic (another keyboard is typing)', 3200);
+    }
+  }, true);
+
+  // ANTI-GHOST GUARD: If user minimizes Chrome or switches away from this window while mic is open, stop cleanly!
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden && voiceState === 'listening') {
+      sendBg({ type: 'STOP_VOICE', discard: false });
+    }
+  });
 
   function getActiveEditable() {
     if (document.activeElement && isEditableElement(document.activeElement)) {
@@ -259,137 +286,146 @@
 
   function insertTextAtTarget(text, { smartSpace = false } = {}) {
     if (!text) return false;
-
-    // Tier 3: Google Docs special route
-    if (location.hostname.includes('docs.google.com') && !getActiveEditable()) {
-      const ok = tryGoogleDocsInsert(text);
-      if (ok) return true;
-    }
-
-    const el = getActiveEditable();
-    if (!el) {
-      copyToClipboard(text);
-      showStatus('Copied to clipboard — click a text box & tap Paste!', 3500);
-      return false;
-    }
-
-    let payload = text;
-    if (smartSpace) {
-      const { prev, next } = getCharsAroundCursor(el);
-      if (prev && !/[\s(\[{'"/-]/.test(prev) && !/^[,.;:!?)\]}]/.test(payload)) {
-        payload = ' ' + payload;
+    isVoxKeyInjecting = true;
+    try {
+      // Tier 3: Google Docs special route
+      if (location.hostname.includes('docs.google.com') && !getActiveEditable()) {
+        const ok = tryGoogleDocsInsert(text);
+        if (ok) return true;
       }
-      // Smart trailing space when dictating IN FRONT OF existing words (e.g. "now" + "what the hell" -> "now what the hell")!
-      if (next && !/[\s,.;:!?)\]}]/.test(next) && !/\s$/.test(payload)) {
-        payload = payload + ' ';
+
+      const el = getActiveEditable();
+      if (!el) {
+        copyToClipboard(text);
+        showStatus('Copied to clipboard — click a text box & tap Paste!', 3500);
+        return false;
       }
-    }
 
-    // Tier 1: Standard <input> / <textarea> (React/Vue/Angular compatible)
-    if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
-      const start = typeof el.selectionStart === 'number' ? el.selectionStart : el.value.length;
-      const end = typeof el.selectionEnd === 'number' ? el.selectionEnd : el.value.length;
-      el.focus();
-      const nextVal = el.value.slice(0, start) + payload + el.value.slice(end);
-      setNativeInputValue(el, nextVal);
-      const newPos = start + payload.length;
-      try { el.setSelectionRange(newPos, newPos); } catch (_) {}
-      el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: payload }));
-      currentTypedWord = getWordBeforeCursor(el);
-      updateSuggestionsBar();
-      updateLiveMirror();
-      return true;
-    }
+      let payload = text;
+      if (smartSpace) {
+        const { prev, next } = getCharsAroundCursor(el);
+        if (prev && !/[\s(\[{'"/-]/.test(prev) && !/^[,.;:!?)\]}]/.test(payload)) {
+          payload = ' ' + payload;
+        }
+        // Smart trailing space when dictating IN FRONT OF existing words (e.g. "now" + "what the hell" -> "now what the hell")!
+        if (next && !/[\s,.;:!?)\]}]/.test(next) && !/\s$/.test(payload)) {
+          payload = payload + ' ';
+        }
+      }
 
-    // Tier 2: contenteditable (Gmail, ChatGPT, Antigravity, Gemini, Notion, Discord, Reddit)
-    if (el.isContentEditable) {
-      const sel = window.getSelection();
-      const liveInside = sel && sel.rangeCount > 0 && el.contains(sel.anchorNode);
-
-      // CRITICAL FIX: ALWAYS keep the LIVE caret position if user clicked/moved inside el!
-      // Only restore savedRange if focus had left el!
-      if (!liveInside) {
+      // Tier 1: Standard <input> / <textarea> (React/Vue/Angular compatible)
+      if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
+        const start = typeof el.selectionStart === 'number' ? el.selectionStart : el.value.length;
+        const end = typeof el.selectionEnd === 'number' ? el.selectionEnd : el.value.length;
         el.focus();
-        if (savedRange && el.contains(savedRange.commonAncestorContainer)) {
-          sel.removeAllRanges();
-          sel.addRange(savedRange);
+        const nextVal = el.value.slice(0, start) + payload + el.value.slice(end);
+        setNativeInputValue(el, nextVal);
+        const newPos = start + payload.length;
+        try { el.setSelectionRange(newPos, newPos); } catch (_) {}
+        el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: payload }));
+        currentTypedWord = getWordBeforeCursor(el);
+        updateSuggestionsBar();
+        updateLiveMirror();
+        return true;
+      }
+
+      // Tier 2: contenteditable (Gmail, ChatGPT, Antigravity, Gemini, Notion, Discord, Reddit)
+      if (el.isContentEditable) {
+        const sel = window.getSelection();
+        const liveInside = sel && sel.rangeCount > 0 && el.contains(sel.anchorNode);
+
+        // CRITICAL FIX: ALWAYS keep the LIVE caret position if user clicked/moved inside el!
+        // Only restore savedRange if focus had left el!
+        if (!liveInside) {
+          el.focus();
+          if (savedRange && el.contains(savedRange.commonAncestorContainer)) {
+            sel.removeAllRanges();
+            sel.addRange(savedRange);
+          } else {
+            const range = document.createRange();
+            range.selectNodeContents(el);
+            range.collapse(false);
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
         } else {
-          const range = document.createRange();
-          range.selectNodeContents(el);
-          range.collapse(false);
+          el.focus();
+        }
+
+        const inserted = document.execCommand('insertText', false, payload);
+        if (!inserted) {
+          const range = sel.getRangeAt(0);
+          range.deleteContents();
+          const node = document.createTextNode(payload);
+          range.insertNode(node);
+          range.setStartAfter(node);
+          range.collapse(true);
           sel.removeAllRanges();
           sel.addRange(range);
+          el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: payload }));
         }
-      } else {
-        el.focus();
+        if (el.classList && el.classList.contains('ql-blank')) {
+          el.classList.remove('ql-blank');
+        }
+        captureSelection();
+        currentTypedWord = getWordBeforeCursor(el);
+        updateSuggestionsBar();
+        updateLiveMirror();
+        return true;
       }
 
-      const inserted = document.execCommand('insertText', false, payload);
-      if (!inserted) {
-        const range = sel.getRangeAt(0);
-        range.deleteContents();
-        const node = document.createTextNode(payload);
-        range.insertNode(node);
-        range.setStartAfter(node);
-        range.collapse(true);
-        sel.removeAllRanges();
-        sel.addRange(range);
-        el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: payload }));
-      }
-      if (el.classList && el.classList.contains('ql-blank')) {
-        el.classList.remove('ql-blank');
-      }
-      captureSelection();
-      currentTypedWord = getWordBeforeCursor(el);
-      updateSuggestionsBar();
-      updateLiveMirror();
-      return true;
+      copyToClipboard(text);
+      showStatus('Copied to clipboard — press Ctrl+V to paste!', 3000);
+      return false;
+    } finally {
+      isVoxKeyInjecting = false;
     }
-
-    copyToClipboard(text);
-    showStatus('Copied to clipboard — press Ctrl+V to paste!', 3000);
-    return false;
   }
 
   function deleteBackChars(count = 1) {
     const el = getActiveEditable();
     if (!el) return;
-    el.focus();
+    isVoxKeyInjecting = true;
+    try {
+      el.focus();
 
-    if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
-      const start = typeof el.selectionStart === 'number' ? el.selectionStart : el.value.length;
-      const end = typeof el.selectionEnd === 'number' ? el.selectionEnd : el.value.length;
-      let nextVal, newPos;
-      if (end > start) {
-        nextVal = el.value.slice(0, start) + el.value.slice(end);
-        newPos = start;
-      } else {
-        const cutStart = Math.max(0, start - count);
-        nextVal = el.value.slice(0, cutStart) + el.value.slice(end);
-        newPos = cutStart;
+      if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
+        const start = typeof el.selectionStart === 'number' ? el.selectionStart : el.value.length;
+        const end = typeof el.selectionEnd === 'number' ? el.selectionEnd : el.value.length;
+        let nextVal, newPos;
+        if (end > start) {
+          nextVal = el.value.slice(0, start) + el.value.slice(end);
+          newPos = start;
+        } else {
+          const cutStart = Math.max(0, start - count);
+          nextVal = el.value.slice(0, cutStart) + el.value.slice(end);
+          newPos = cutStart;
+        }
+        setNativeInputValue(el, nextVal);
+        try { el.setSelectionRange(newPos, newPos); } catch (_) {}
+        el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
+        currentTypedWord = getWordBeforeCursor(el);
+        updateSuggestionsBar();
+        return;
       }
-      setNativeInputValue(el, nextVal);
-      try { el.setSelectionRange(newPos, newPos); } catch (_) {}
-      el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
-      currentTypedWord = getWordBeforeCursor(el);
-      updateSuggestionsBar();
-      return;
-    }
 
-    if (el.isContentEditable) {
-      const sel = window.getSelection();
-      const liveInside = sel && sel.rangeCount > 0 && el.contains(sel.anchorNode);
-      if (!liveInside && savedRange && el.contains(savedRange.commonAncestorContainer)) {
-        sel.removeAllRanges();
-        sel.addRange(savedRange);
+      if (el.isContentEditable) {
+        const sel = window.getSelection();
+        const liveInside = sel && sel.rangeCount > 0 && el.contains(sel.anchorNode);
+        if (!liveInside && savedRange && el.contains(savedRange.commonAncestorContainer)) {
+          sel.removeAllRanges();
+          sel.addRange(savedRange);
+        }
+        for (let i = 0; i < count; i++) {
+          document.execCommand('delete', false);
+        }
+        captureSelection();
+        currentTypedWord = getWordBeforeCursor(el);
+        updateSuggestionsBar();
+        updateLiveMirror();
       }
-      for (let i = 0; i < count; i++) {
-        document.execCommand('delete', false);
-      }
-      captureSelection();
-      currentTypedWord = getWordBeforeCursor(el);
-      updateSuggestionsBar();
-      updateLiveMirror();
+    } finally {
+      isVoxKeyInjecting = false;
     }
   }
 
@@ -412,39 +448,43 @@
   function replaceRecentPhrase(wrong, right) {
     const el = getActiveEditable();
     if (!el || !wrong) return false;
-    el.focus();
+    isVoxKeyInjecting = true;
+    try {
+      el.focus();
 
-    if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
-      const pos = typeof el.selectionStart === 'number' ? el.selectionStart : el.value.length;
-      const lookback = el.value.slice(Math.max(0, pos - 260), pos);
-      const idx = lookback.toLowerCase().lastIndexOf(wrong.toLowerCase());
-      if (idx >= 0) {
-        const absStart = Math.max(0, pos - 260) + idx;
-        const absEnd = absStart + wrong.length;
-        const nextVal = el.value.slice(0, absStart) + right + el.value.slice(absEnd);
-        setNativeInputValue(el, nextVal);
-        const newPos = absStart + right.length;
-        try { el.setSelectionRange(newPos, newPos); } catch (_) {}
-        el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertReplacementText', data: right }));
-        return true;
+      if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
+        const pos = typeof el.selectionStart === 'number' ? el.selectionStart : el.value.length;
+        const lookback = el.value.slice(Math.max(0, pos - 280), pos);
+        const idx = lookback.toLowerCase().lastIndexOf(wrong.toLowerCase());
+        if (idx >= 0) {
+          const absStart = Math.max(0, pos - 280) + idx;
+          const absEnd = absStart + wrong.length;
+          const nextVal = el.value.slice(0, absStart) + right + el.value.slice(absEnd);
+          setNativeInputValue(el, nextVal);
+          const newPos = absStart + right.length;
+          try { el.setSelectionRange(newPos, newPos); } catch (_) {}
+          el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertReplacementText', data: right }));
+          return true;
+        }
+        return false;
+      }
+
+      if (el.isContentEditable) {
+        // Strictly inspect text BEFORE the live cursor first so mid-sentence / front-of-box upgrades NEVER duplicate trailing text!
+        const before = getContextBeforeCursor();
+        const idx = before.toLowerCase().lastIndexOf(wrong.toLowerCase());
+        if (idx >= 0 && before.length - idx <= 280) {
+          const charsBack = before.length - idx;
+          const afterWrongBeforeCursor = before.slice(idx + wrong.length);
+          deleteBackChars(charsBack);
+          insertTextAtTarget(right + afterWrongBeforeCursor, { smartSpace: false });
+          return true;
+        }
       }
       return false;
+    } finally {
+      isVoxKeyInjecting = false;
     }
-
-    if (el.isContentEditable) {
-      // Find & replace inside active text node or trailing content
-      const text = el.innerText || '';
-      const idx = text.toLowerCase().lastIndexOf(wrong.toLowerCase());
-      if (idx >= 0 && text.length - idx <= 260) {
-        // Delete back from end to start of wrong phrase if at end
-        const tailLen = text.length - idx;
-        const afterWrong = text.slice(idx + wrong.length);
-        deleteBackChars(tailLen);
-        insertTextAtTarget(right + afterWrong);
-        return true;
-      }
-    }
-    return false;
   }
 
   function moveCaret(dir) {
@@ -616,17 +656,36 @@
   let vaultSearchQuery = '';
 
   async function toggleVoice() {
-    if (voiceState === 'listening' || voiceState === 'processing') {
-      await sendBg({ type: 'STOP_VOICE' });
+    // 1-TAP DEADLOCK BREAKER: If stuck in 'processing', tapping Mic immediately resets to idle!
+    if (voiceState === 'processing') {
+      setVoiceUI('idle');
+      await sendBg({ type: 'STOP_VOICE', discard: true });
+      showStatus('Reset mic — tap again to speak', 1800);
       return;
     }
+
+    if (voiceState === 'listening') {
+      const res = await sendBg({ type: 'STOP_VOICE', discard: false });
+      // Never get stuck listening if offscreen was already closed or had no audio to send!
+      if (!res || !res.ok || !res.dispatchedGroq) {
+        setVoiceUI('idle');
+      }
+      return;
+    }
+
     const ctx = getContextBeforeCursor();
     const res = await sendBg({ type: 'START_VOICE', pageContext: ctx });
     if (res && res.ok) {
       voiceEngineLabel = res.resolvedEngine || 'browser';
       setVoiceUI('listening');
-    } else if (res && res.error) {
-      showStatus(res.error, 4000);
+    } else {
+      setVoiceUI('idle');
+      if (res && res.error) {
+        const msg = /context invalidated/i.test(res.error)
+          ? 'VoxKey updated — refresh this tab once!'
+          : res.error;
+        showStatus(msg, 4000);
+      }
     }
   }
 
@@ -644,6 +703,20 @@
 
   function setVoiceUI(state) {
     voiceState = state;
+    if (processingWatchdog) {
+      clearTimeout(processingWatchdog);
+      processingWatchdog = null;
+    }
+    if (state === 'processing') {
+      // Safety net: NEVER stay stuck in yellow 'processing' state longer than 10s!
+      processingWatchdog = setTimeout(() => {
+        if (voiceState === 'processing') {
+          setVoiceUI('idle');
+          sendBg({ type: 'STOP_VOICE', discard: true });
+          showStatus('Timed out — tap Mic to speak again', 3000);
+        }
+      }, 10000);
+    }
     if (ui.micBtn) {
       ui.micBtn.classList.toggle('listening', state === 'listening');
       ui.micBtn.classList.toggle('processing', state === 'processing');
@@ -655,6 +728,13 @@
     if (ui.pillMic) {
       ui.pillMic.classList.toggle('listening', state === 'listening');
       ui.pillMic.classList.toggle('processing', state === 'processing');
+    }
+    if (state === 'listening') {
+      statusBanner = '';
+      if (statusBannerTimer) {
+        clearTimeout(statusBannerTimer);
+        statusBannerTimer = null;
+      }
     }
     if (state === 'idle') {
       interimText = '';
@@ -685,6 +765,12 @@
     return 'Browser Mic';
   }
 
+  function formatLiveTail(str, maxChars = 84) {
+    const clean = String(str || '').trim();
+    if (clean.length <= maxChars) return clean;
+    return '…' + clean.slice(-(maxChars - 1)).trimStart();
+  }
+
   function renderStatusBar() {
     let text = '';
     let cls = 'vx-status-text';
@@ -693,11 +779,11 @@
       text = statusBanner;
       cls = 'vx-status-text banner';
     } else if (voiceState === 'processing') {
-      text = '✨ AI matching your accent...';
+      text = '⚡ Dropping your words...';
       cls = 'vx-status-text processing';
     } else if (voiceState === 'listening') {
-      if (interimText) {
-        text = interimText;
+      if (interimText && interimText.trim()) {
+        text = `🔴 ${formatLiveTail(interimText, 84)}`;
         cls = 'vx-status-text interim';
       } else if (voiceEngineLabel === 'groq') {
         const isManual = Number(settings.autoStopSilenceSec || 0) === 0;
@@ -849,7 +935,9 @@
     });
     ui.miniClose.addEventListener('click', async () => {
       if (voiceState === 'listening' || voiceState === 'processing') {
-        await sendBg({ type: 'STOP_VOICE' });
+        const wasProc = voiceState === 'processing';
+        setVoiceUI('idle');
+        await sendBg({ type: 'STOP_VOICE', discard: wasProc });
       }
       closeMiniBar();
     });
@@ -1689,6 +1777,7 @@
       const text = msg.text || '';
       if (text) {
         insertTextAtTarget(text, { smartSpace: true });
+        lastCommitId = msg.commitId || null;
         lastDictatedText = text;
         lastDictatedRaw = msg.raw || text;
         lastSuggestions = msg.suggestions || [];
@@ -1713,6 +1802,45 @@
         renderMiniChips();
         if (activeTab === 'history') renderHistory();
       }
+      return;
+    }
+
+    // Silent In-Place AI Upgrade: arrives ~0.35s after instant Whisper drop!
+    // Smoothly swaps accent/grammar fixes right in place & lights up amber unsure-word chips!
+    if (msg.type === 'VOICE_UPGRADE') {
+      if (!msg.commitId || msg.commitId !== lastCommitId) return;
+
+      let swapped = false;
+      if (msg.textChanged && msg.originalText && msg.upgradedText) {
+        swapped = replaceRecentPhrase(msg.originalText, msg.upgradedText);
+        if (swapped) {
+          lastDictatedText = msg.upgradedText;
+        }
+        if (Array.isArray(settings.history)) {
+          settings.history = settings.history.map((h) =>
+            h.id === msg.commitId ? { ...h, text: msg.upgradedText, aiPolished: true } : h
+          );
+        }
+      }
+
+      if (Array.isArray(msg.suggestions)) {
+        lastSuggestions = msg.suggestions;
+        lastUncertainWords = new Set();
+        for (const s of lastSuggestions) {
+          if (s.kind === 'uncertain' && s.wrong) lastUncertainWords.add(String(s.wrong).toLowerCase());
+        }
+      }
+
+      if (lastUncertainWords.size > 0) {
+        showStatus('⚠️ Tap highlighted word option below if needed', 3200);
+      } else if (swapped) {
+        showStatus('✨ AI Accent-Fixed', 1500);
+      }
+
+      updateLiveMirror();
+      updateSuggestionsBar();
+      renderMiniChips();
+      if (activeTab === 'history') renderHistory();
     }
   });
 

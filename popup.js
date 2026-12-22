@@ -98,7 +98,7 @@
 
   popupMicBtn.addEventListener('click', () => {
     if (listening) {
-      chrome.runtime.sendMessage({ type: 'STOP_VOICE' });
+      chrome.runtime.sendMessage({ type: 'STOP_VOICE', discard: false });
       listening = false;
       popupMicBtn.className = 'btn mic';
       popupMicBtn.textContent = '🎤 Start Voice';
@@ -112,6 +112,12 @@
       type: 'START_VOICE',
       fromPopup: true,
       pageContext: scratchpad.value.slice(-140)
+    }, (res) => {
+      if (chrome.runtime.lastError || !res || !res.ok) {
+        listening = false;
+        popupMicBtn.className = 'btn mic';
+        popupMicBtn.textContent = '🎤 Start Voice';
+      }
     });
   });
 
@@ -143,12 +149,13 @@
         popupMicBtn.textContent = '🎤 Start Voice';
       } else if (msg.state === 'processing') {
         popupMicBtn.className = 'btn mic processing';
-        popupMicBtn.textContent = '✨ Cleaning...';
-        setStatus('AI matching your accent...');
+        popupMicBtn.textContent = '⚡ Dropping...';
+        setStatus('Dropping your clean words...');
       }
     }
     if (msg.type === 'VOICE_INTERIM' && msg.text) {
-      setStatus(`Hearing: "${msg.text}"`);
+      const tail = msg.text.length > 72 ? '…' + msg.text.slice(-71).trimStart() : msg.text;
+      setStatus(`🔴 ${tail}`);
     }
     if (msg.type === 'VOICE_ERROR') {
       setStatus(msg.message || 'Voice error');
@@ -158,6 +165,17 @@
       scratchpad.value += sep + msg.text;
       navigator.clipboard.writeText(scratchpad.value).catch(() => {});
       setStatus('Typed & auto-copied to clipboard!', true);
+    }
+    if (msg.type === 'VOICE_UPGRADE' && msg.textChanged && msg.originalText && msg.upgradedText) {
+      const idx = scratchpad.value.lastIndexOf(msg.originalText);
+      if (idx >= 0) {
+        scratchpad.value =
+          scratchpad.value.slice(0, idx) +
+          msg.upgradedText +
+          scratchpad.value.slice(idx + msg.originalText.length);
+        navigator.clipboard.writeText(scratchpad.value).catch(() => {});
+        setStatus('✨ AI Accent-Fixed & re-copied!', true);
+      }
     }
   });
 })();

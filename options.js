@@ -24,7 +24,8 @@
     $('engine-select').value = settings.engine || 'auto';
     $('mode-select').value = settings.aiMode || 'clean';
     $('native-lang').value = settings.nativeLanguage || '';
-    $('silence-sec').value = String(settings.autoStopSilenceSec ?? 2.2);
+    const rawSec = String(settings.autoStopSilenceSec ?? 1.1);
+    $('silence-sec').value = ['1.1', '1.8', '2.8', '0'].includes(rawSec) ? rawSec : '1.1';
     $('ai-proofread').checked = Boolean(settings.aiProofreadEnabled);
     $('esl-rescue').checked = Boolean(settings.eslRescueEnabled);
     $('voice-cmds').checked = Boolean(settings.voiceCommandsEnabled);

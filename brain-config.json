@@ -1,6 +1,6 @@
 {
-  "configVersion": 3,
-  "latestExtensionVersion": "1.3.0",
+  "configVersion": 4,
+  "latestExtensionVersion": "2.0.0",
   "downloadUrl": "https://github.com/cgfxxxnjft/voxkey-chromebook/archive/refs/heads/main.zip",
   "groqWhisperModels": [
     "whisper-large-v3-turbo",
@@ -32,5 +32,5 @@
     }
   ],
   "deepgramModel": "nova-3",
-  "notes": "v1.2.0: qwen3.8-27b primary (400ms JSON unsure-word detection), gpt-oss fallbacks with safe token headroom."
+  "notes": "v2.0.0: Dual-Stream real-time top-bar words, 0.3s Instant-Drop + silent in-place AI accent upgrade, MV3 persistent session (zero freezes), 1-tap deadlock breaker, and anti-ghost/anti-duplicate mic protection."
 }
