@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>VoxKey AI — One-Time Mic Setup</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+      background: radial-gradient(circle at top, #1e293b, #0b1120 70%);
+      color: #f8fafc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      padding: 24px;
+    }
+    .card {
+      width: 100%; max-width: 500px; background: rgba(15, 23, 42, 0.92);
+      border: 1px solid rgba(96, 165, 250, 0.35); border-radius: 20px; padding: 32px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55); text-align: center;
+    }
+    .icon {
+      width: 68px; height: 68px; margin: 0 auto 18px; border-radius: 18px;
+      background: linear-gradient(135deg, #2563eb, #4f46e5);
+      display: flex; align-items: center; justify-content: center; font-size: 32px;
+      box-shadow: 0 10px 28px rgba(37, 99, 235, 0.45);
+    }
+    h1 { margin: 0 0 10px; font-size: 24px; }
+    p { margin: 0 0 22px; color: #cbd5e1; line-height: 1.55; font-size: 15px; }
+    .btn {
+      appearance: none; border: none; border-radius: 12px; width: 100%; padding: 14px 20px;
+      background: linear-gradient(135deg, #2563eb, #4f46e5); color: #fff;
+      font-size: 16px; font-weight: 700; cursor: pointer;
+      box-shadow: 0 8px 24px rgba(37, 99, 235, 0.45);
+    }
+    .btn:hover { filter: brightness(1.1); }
+    .btn.ok { background: linear-gradient(135deg, #10b981, #059669); box-shadow: 0 8px 24px rgba(16, 185, 129, 0.4); }
+    .status {
+      margin-top: 18px; padding: 12px; border-radius: 10px; font-size: 14px;
+      background: rgba(30, 41, 59, 0.9); color: #94a3b8; display: none;
+    }
+    .status.show { display: block; }
+    .status.good { background: rgba(16, 185, 129, 0.16); color: #6ee7b7; border: 1px solid rgba(52, 211, 153, 0.4); }
+    .status.bad { background: rgba(239, 68, 68, 0.16); color: #fca5a5; border: 1px solid rgba(248, 113, 113, 0.4); }
+    .links { margin-top: 18px; display: flex; justify-content: center; gap: 14px; }
+    .link-btn {
+      appearance: none; background: transparent; border: 1px solid rgba(148, 163, 184, 0.3);
+      color: #cbd5e1; padding: 8px 14px; border-radius: 8px; font-size: 13px; cursor: pointer;
+    }
+    .link-btn:hover { background: rgba(148, 163, 184, 0.15); color: #fff; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="icon">🎤</div>
+    <h1>Allow Microphone Once</h1>
+    <p>
+      Click the button below and choose <strong>Allow</strong> when Chrome asks.<br />
+      You only do this <strong>one time</strong> — after this, VoxKey AI can hear you on <strong>every website</strong> with zero popups!
+    </p>
+    <button id="allow-btn" class="btn" type="button">Enable Microphone for VoxKey AI</button>
+    <div id="status" class="status"></div>
+    <div class="links">
+      <button id="open-settings" class="link-btn" type="button">Open VoxKey Settings</button>
+      <button id="close-tab" class="link-btn" type="button">Close Tab</button>
+    </div>
+  </div>
+  <script src="mic-setup.js"></script>
+</body>
+</html>

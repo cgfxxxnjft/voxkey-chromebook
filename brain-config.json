@@ -1,0 +1,34 @@
+{
+  "configVersion": 1,
+  "latestExtensionVersion": "1.1.0",
+  "downloadUrl": "https://github.com/cgfxxxnjft/voxkey-chromebook/releases/latest/download/voxkey-chromebook.zip",
+  "groqWhisperModels": [
+    "whisper-large-v3-turbo",
+    "whisper-large-v3"
+  ],
+  "groqChatModels": [
+    {
+      "id": "openai/gpt-oss-20b",
+      "extra": {
+        "reasoning_effort": "low",
+        "include_reasoning": false
+      }
+    },
+    {
+      "id": "openai/gpt-oss-120b",
+      "extra": {
+        "reasoning_effort": "low",
+        "include_reasoning": false
+      }
+    },
+    {
+      "id": "qwen/qwen3.8-27b",
+      "extra": {
+        "reasoning_effort": "none",
+        "include_reasoning": false
+      }
+    }
+  ],
+  "deepgramModel": "nova-3",
+  "notes": "Live-syncable AI Brain config. Clicking 'Sync AI Brain' in VoxKey Settings updates models and accent prompts without reinstalling the extension."
+}

@@ -1,0 +1,80 @@
+{
+  "manifest_version": 3,
+  "name": "VoxKey AI \u2014 Smart Voice & On-Screen Keyboard",
+  "short_name": "VoxKey AI",
+  "version": "1.1.0",
+  "description": "Zero-lag on-screen typing keyboard + accent-proof AI voice dictation with self-learning personal memory for Chromebook.",
+  "permissions": [
+    "storage",
+    "offscreen",
+    "activeTab",
+    "scripting",
+    "clipboardWrite"
+  ],
+  "host_permissions": [
+    "https://api.groq.com/*",
+    "https://api.deepgram.com/*",
+    "wss://api.deepgram.com/*",
+    "https://raw.githubusercontent.com/*",
+    "https://api.github.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "VoxKey AI Keyboard & Voice",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "options_page": "options.html",
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "shared/accent-engine.js",
+        "content.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
+  "commands": {
+    "toggle-keyboard": {
+      "suggested_key": {
+        "default": "Alt+Shift+K"
+      },
+      "description": "Show or hide the VoxKey on-screen keyboard"
+    },
+    "toggle-voice": {
+      "suggested_key": {
+        "default": "Alt+Shift+V"
+      },
+      "description": "Start or stop VoxKey voice dictation"
+    }
+  },
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "icons/*"
+      ],
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ]
+    }
+  ],
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwLBQ1Ekzs4c0YBORlqQ004ytl7p6cHzxStr3e83qodz8dJ+780Vi2v1Cy5xgV2XMjWp5t0WGeNRI17oGzlxYJhGavcUL4OcbP8qzDNiC2JlGuaU43SHtmd7GWOar3qlC04rU1U6mqlLDWQS0CoKIcMn4yLV/2/jqpOtZPNp+w6+XAV+hbqDUWRzELmCpDayuitbIhTERhtZBvM05zNmaiWyytSs4pWmdamQKAeH0UGYVi0Zbx7DgKEmNs35KIkUpNbFQLEFwFVk98te+LzJPjYkJKT6hDG+Wr0LpJoNJUV7WEMlyZaj3f4DDIDI97zXXo8FwJ8nSbRcBmBkDtw3sswIDAQAB"
+}

@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>VoxKey AI</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; width: 350px; background: #0f172a; color: #f1f5f9;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      padding: 14px;
+    }
+    .hdr { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+    .brand { display: flex; align-items: center; gap: 8px; }
+    .brand img { width: 26px; height: 26px; border-radius: 6px; }
+    .brand-title { font-size: 15px; font-weight: 700; }
+    .badge {
+      font-size: 11px; font-weight: 600; padding: 3px 8px; border-radius: 999px;
+      background: rgba(59, 130, 246, 0.2); color: #93c5fd; border: 1px solid rgba(96, 165, 250, 0.35);
+    }
+    .main-btn {
+      width: 100%; appearance: none; border: none; border-radius: 10px; padding: 11px 14px;
+      background: linear-gradient(135deg, #2563eb, #4f46e5); color: #fff;
+      font-size: 14px; font-weight: 700; cursor: pointer; margin-bottom: 10px;
+      display: flex; align-items: center; justify-content: center; gap: 8px;
+    }
+    .main-btn:hover { filter: brightness(1.08); }
+    .card {
+      background: #1e293b; border: 1px solid rgba(148, 163, 184, 0.2);
+      border-radius: 12px; padding: 11px; margin-bottom: 10px;
+    }
+    .card-title { font-size: 12px; font-weight: 700; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.4px; margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; }
+    textarea {
+      width: 100%; height: 84px; resize: vertical; background: #0f172a; color: #f8fafc;
+      border: 1px solid rgba(148, 163, 184, 0.28); border-radius: 8px; padding: 8px;
+      font-family: inherit; font-size: 13.5px; outline: none;
+    }
+    textarea:focus { border-color: #60a5fa; }
+    .row { display: flex; gap: 6px; margin-top: 8px; }
+    .btn {
+      flex: 1; appearance: none; border: 1px solid rgba(148, 163, 184, 0.25);
+      background: #0f172a; color: #e2e8f0; border-radius: 8px; padding: 8px 10px;
+      font-size: 12.5px; font-weight: 600; cursor: pointer;
+    }
+    .btn:hover { background: #334155; color: #fff; }
+    .btn.mic { background: #2563eb; border-color: #3b82f6; color: #fff; }
+    .btn.mic.listening { background: #ef4444; border-color: #f87171; }
+    .btn.mic.processing { background: #f59e0b; border-color: #fbbf24; color: #0f172a; }
+    .hint { font-size: 11.5px; color: #94a3b8; margin-top: 6px; min-height: 16px; }
+    .hint.good { color: #34d399; }
+    .footer { display: flex; gap: 6px; }
+  </style>
+</head>
+<body>
+  <div class="hdr">
+    <div class="brand">
+      <img src="icons/icon48.png" alt="" />
+      <span class="brand-title">VoxKey AI</span>
+    </div>
+    <span id="engine-badge" class="badge">Instant Free</span>
+  </div>
+
+  <button id="toggle-kb" class="main-btn" type="button">⌨️ Show / Hide On-Screen Keyboard</button>
+
+  <div class="card">
+    <div class="card-title">
+      <span>Quick Dictate Scratchpad</span>
+      <span style="font-weight:500;text-transform:none;color:#64748b;">Auto-copies for anywhere</span>
+    </div>
+    <textarea id="scratchpad" placeholder="Click Mic below to dictate here — works even for URL bar or Android apps (auto-copies to clipboard)!"></textarea>
+    <div class="row">
+      <button id="popup-mic" class="btn mic" type="button">🎤 Start Voice</button>
+      <button id="copy-btn" class="btn" type="button">📋 Copy</button>
+      <button id="clear-btn" class="btn" type="button" style="flex:0.5;">Clear</button>
+    </div>
+    <div id="popup-status" class="hint">Shortcuts: Alt+Shift+K (Keyboard) · Alt+Shift+V (Voice)</div>
+  </div>
+
+  <div class="footer">
+    <button id="mic-setup-btn" class="btn" type="button">🎙️ Mic Setup</button>
+    <button id="options-btn" class="btn" type="button">⚙️ Settings & AI Keys</button>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
