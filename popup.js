@@ -2,6 +2,10 @@
   'use strict';
   const toggleKbBtn = document.getElementById('toggle-kb');
   const engineBadge = document.getElementById('engine-badge');
+  const quickKeyCard = document.getElementById('quick-key-card');
+  const qkInput = document.getElementById('qk-input');
+  const qkSave = document.getElementById('qk-save');
+  const qkMsg = document.getElementById('qk-msg');
   const scratchpad = document.getElementById('scratchpad');
   const popupMicBtn = document.getElementById('popup-mic');
   const copyBtn = document.getElementById('copy-btn');
@@ -13,9 +17,9 @@
   let listening = false;
 
   function engineName(code) {
-    if (code === 'deepgram') return 'Deepgram Nova-3';
-    if (code === 'groq') return 'Groq Whisper AI';
-    return 'Instant Free';
+    if (code === 'deepgram') return 'Nova-3 Live';
+    if (code === 'groq') return 'Whisper AI';
+    return 'Browser Mic';
   }
 
   function setStatus(msg, good = false) {
@@ -23,12 +27,48 @@
     statusEl.className = good ? 'hint good' : 'hint';
   }
 
-  chrome.runtime.sendMessage({ type: 'GET_SETTINGS' }, (res) => {
-    if (res && res.ok && res.settings) {
-      const s = res.settings;
-      const ai = s.hasGroqKey && s.aiProofreadEnabled ? ' + AI' : '';
-      engineBadge.textContent = `${engineName(s.resolvedEngine)}${ai}`;
+  function refreshBadge(s) {
+    if (!s) return;
+    const ai = s.hasGroqKey && s.aiProofreadEnabled ? ' + AI' : '';
+    engineBadge.textContent = `${engineName(s.resolvedEngine)}${ai}`;
+    engineBadge.className = s.hasGroqKey || s.hasDeepgramKey ? 'badge pro' : 'badge';
+    if (!s.hasGroqKey) {
+      quickKeyCard.classList.remove('hidden');
+    } else {
+      quickKeyCard.classList.add('hidden');
     }
+  }
+
+  chrome.runtime.sendMessage({ type: 'GET_SETTINGS' }, (res) => {
+    if (res && res.ok && res.settings) refreshBadge(res.settings);
+  });
+
+  qkSave.addEventListener('click', () => {
+    const key = qkInput.value.trim();
+    if (!key) {
+      qkMsg.textContent = 'Paste your gsk_... key first.';
+      qkMsg.className = 'qk-msg err';
+      return;
+    }
+    qkSave.disabled = true;
+    qkMsg.textContent = 'Verifying Groq key...';
+    qkMsg.className = 'qk-msg';
+    chrome.runtime.sendMessage({ type: 'TEST_API_KEY', provider: 'groq', key }, (res) => {
+      if (res && res.ok) {
+        chrome.runtime.sendMessage({ type: 'UPDATE_SETTINGS', partial: { groqApiKey: key } }, (saved) => {
+          qkMsg.textContent = '✓ Whisper AI + Accent Brain Activated!';
+          qkMsg.className = 'qk-msg ok';
+          setStatus('Whisper AI activated permanently!', true);
+          if (saved && saved.settings) {
+            setTimeout(() => refreshBadge(saved.settings), 900);
+          }
+        });
+      } else {
+        qkSave.disabled = false;
+        qkMsg.textContent = (res && res.message) || 'Key verification failed.';
+        qkMsg.className = 'qk-msg err';
+      }
+    });
   });
 
   toggleKbBtn.addEventListener('click', async () => {

@@ -101,23 +101,33 @@
     const ed = findDeepEditable(e);
     if (ed) {
       lastEditable = ed;
+      captureSelection();
       if (isOpen) {
         currentTypedWord = getWordBeforeCursor(ed);
-        captureSelection();
         updateSuggestionsBar();
+        updateLiveMirror();
       } else if (settings.autoOpenOnFocus) {
         openKeyboard();
       }
     }
   }, true);
 
-  document.addEventListener('selectionchange', () => {
-    if (!isOpen) return;
-    if (document.activeElement && isEditableElement(document.activeElement)) {
-      lastEditable = document.activeElement;
+  // Track exact cursor position whenever user clicks or moves arrow keys inside an editable box!
+  // Lightweight O(1) check so clicking corner Mic NEVER jumps back to the end of text!
+  function syncLiveCaret() {
+    const active = document.activeElement;
+    if (active && isEditableElement(active)) {
+      lastEditable = active;
       captureSelection();
+      if (isOpen) {
+        currentTypedWord = getWordBeforeCursor(active);
+        updateLiveMirror();
+      }
     }
-  }, true);
+  }
+  document.addEventListener('selectionchange', syncLiveCaret, true);
+  document.addEventListener('mouseup', syncLiveCaret, true);
+  document.addEventListener('keyup', syncLiveCaret, true);
 
   function getActiveEditable() {
     if (document.activeElement && isEditableElement(document.activeElement)) {
@@ -140,22 +150,65 @@
       return el.value.slice(Math.max(0, pos - 160), pos);
     }
     if (el.isContentEditable) {
+      const r = getLiveOrSavedRange(el);
+      if (r) {
+        try {
+          const pre = document.createRange();
+          pre.selectNodeContents(el);
+          pre.setEnd(r.startContainer, r.startOffset);
+          return pre.toString().slice(-160);
+        } catch (_) {}
+      }
       return (el.innerText || el.textContent || '').slice(-160);
     }
     return '';
   }
 
-  function getCharBeforeCursor(el) {
-    if (!el) return '';
+  function getLiveOrSavedRange(el) {
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0 && el.contains(sel.anchorNode)) {
+      return sel.getRangeAt(0);
+    }
+    if (savedRange && el.contains(savedRange.commonAncestorContainer)) {
+      return savedRange;
+    }
+    return null;
+  }
+
+  function getCharsAroundCursor(el) {
+    if (!el) return { prev: '', next: '' };
     if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
-      const pos = typeof el.selectionStart === 'number' ? el.selectionStart : el.value.length;
-      return pos > 0 ? el.value[pos - 1] : '';
+      const start = typeof el.selectionStart === 'number' ? el.selectionStart : el.value.length;
+      const end = typeof el.selectionEnd === 'number' ? el.selectionEnd : el.value.length;
+      return {
+        prev: start > 0 ? el.value[start - 1] : '',
+        next: end < el.value.length ? el.value[end] : ''
+      };
     }
     if (el.isContentEditable) {
+      const r = getLiveOrSavedRange(el);
+      if (r) {
+        try {
+          const pre = document.createRange();
+          pre.selectNodeContents(el);
+          pre.setEnd(r.startContainer, r.startOffset);
+          const preTxt = pre.toString();
+
+          const post = document.createRange();
+          post.selectNodeContents(el);
+          post.setStart(r.endContainer, r.endOffset);
+          const postTxt = post.toString();
+
+          return {
+            prev: preTxt.length > 0 ? preTxt[preTxt.length - 1] : '',
+            next: postTxt.length > 0 ? postTxt[0] : ''
+          };
+        } catch (_) {}
+      }
       const txt = el.innerText || el.textContent || '';
-      return txt.length > 0 ? txt[txt.length - 1] : '';
+      return { prev: txt.length > 0 ? txt[txt.length - 1] : '', next: '' };
     }
-    return '';
+    return { prev: '', next: '' };
   }
 
   function getWordBeforeCursor(el) {
@@ -165,7 +218,7 @@
       const pos = typeof el.selectionStart === 'number' ? el.selectionStart : el.value.length;
       before = el.value.slice(Math.max(0, pos - 40), pos);
     } else if (el.isContentEditable) {
-      before = (el.innerText || el.textContent || '').slice(-40);
+      before = getContextBeforeCursor().slice(-40);
     }
     const m = before.match(/([a-zA-Z']+)$/);
     return m ? m[1] : '';
@@ -222,18 +275,21 @@
 
     let payload = text;
     if (smartSpace) {
-      const prev = getCharBeforeCursor(el);
+      const { prev, next } = getCharsAroundCursor(el);
       if (prev && !/[\s(\[{'"/-]/.test(prev) && !/^[,.;:!?)\]}]/.test(payload)) {
         payload = ' ' + payload;
       }
+      // Smart trailing space when dictating IN FRONT OF existing words (e.g. "now" + "what the hell" -> "now what the hell")!
+      if (next && !/[\s,.;:!?)\]}]/.test(next) && !/\s$/.test(payload)) {
+        payload = payload + ' ';
+      }
     }
-
-    el.focus();
 
     // Tier 1: Standard <input> / <textarea> (React/Vue/Angular compatible)
     if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') {
       const start = typeof el.selectionStart === 'number' ? el.selectionStart : el.value.length;
       const end = typeof el.selectionEnd === 'number' ? el.selectionEnd : el.value.length;
+      el.focus();
       const nextVal = el.value.slice(0, start) + payload + el.value.slice(end);
       setNativeInputValue(el, nextVal);
       const newPos = start + payload.length;
@@ -241,26 +297,35 @@
       el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: payload }));
       currentTypedWord = getWordBeforeCursor(el);
       updateSuggestionsBar();
+      updateLiveMirror();
       return true;
     }
 
-    // Tier 2: contenteditable (Gmail, ChatGPT, Antigravity, Notion, Discord, Reddit)
+    // Tier 2: contenteditable (Gmail, ChatGPT, Antigravity, Gemini, Notion, Discord, Reddit)
     if (el.isContentEditable) {
       const sel = window.getSelection();
-      if (savedRange && el.contains(savedRange.commonAncestorContainer)) {
-        sel.removeAllRanges();
-        sel.addRange(savedRange);
-      } else if (!sel || sel.rangeCount === 0 || !el.contains(sel.anchorNode)) {
-        const range = document.createRange();
-        range.selectNodeContents(el);
-        range.collapse(false);
-        sel.removeAllRanges();
-        sel.addRange(range);
+      const liveInside = sel && sel.rangeCount > 0 && el.contains(sel.anchorNode);
+
+      // CRITICAL FIX: ALWAYS keep the LIVE caret position if user clicked/moved inside el!
+      // Only restore savedRange if focus had left el!
+      if (!liveInside) {
+        el.focus();
+        if (savedRange && el.contains(savedRange.commonAncestorContainer)) {
+          sel.removeAllRanges();
+          sel.addRange(savedRange);
+        } else {
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          range.collapse(false);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+      } else {
+        el.focus();
       }
 
       const inserted = document.execCommand('insertText', false, payload);
       if (!inserted) {
-        // Fallback: direct Range text node insert + InputEvent
         const range = sel.getRangeAt(0);
         range.deleteContents();
         const node = document.createTextNode(payload);
@@ -277,6 +342,7 @@
       captureSelection();
       currentTypedWord = getWordBeforeCursor(el);
       updateSuggestionsBar();
+      updateLiveMirror();
       return true;
     }
 
@@ -312,7 +378,8 @@
 
     if (el.isContentEditable) {
       const sel = window.getSelection();
-      if (savedRange && el.contains(savedRange.commonAncestorContainer)) {
+      const liveInside = sel && sel.rangeCount > 0 && el.contains(sel.anchorNode);
+      if (!liveInside && savedRange && el.contains(savedRange.commonAncestorContainer)) {
         sel.removeAllRanges();
         sel.addRange(savedRange);
       }
@@ -322,6 +389,7 @@
       captureSelection();
       currentTypedWord = getWordBeforeCursor(el);
       updateSuggestionsBar();
+      updateLiveMirror();
     }
   }
 
@@ -457,7 +525,96 @@
     }
   }
 
+  // ==================== PAGE AUTO-LIFT (LIFTS ANTIGRAVITY / GEMINI / CHATGPT ABOVE DOCKED KEYBOARD!) ====================
+  let liftedState = null;
+
+  function applyPageLift() {
+    removePageLift();
+    if (!isOpen || settings.dockMode !== 'docked' || settings.autoLiftPage === false) return;
+    if (!ui.panel) return;
+
+    requestAnimationFrame(() => {
+      if (!isOpen || settings.dockMode !== 'docked' || !ui.panel) return;
+      const kbH = ui.panel.offsetHeight || 295;
+      const htmlEl = document.documentElement;
+      const bodyEl = document.body;
+      if (!htmlEl || !bodyEl) return;
+
+      const saved = {
+        htmlHeight: htmlEl.style.height,
+        htmlMaxHeight: htmlEl.style.maxHeight,
+        bodyHeight: bodyEl.style.height,
+        bodyMaxHeight: bodyEl.style.maxHeight,
+        bodyPaddingBottom: bodyEl.style.paddingBottom,
+        fixedLifted: []
+      };
+
+      const isAppShell = (document.documentElement.scrollHeight <= window.innerHeight + 40) ||
+        getComputedStyle(bodyEl).overflowY === 'hidden' ||
+        getComputedStyle(htmlEl).overflowY === 'hidden';
+
+      if (isAppShell) {
+        // Full-viewport SPA (Cloud Antigravity, Gemini, ChatGPT, Discord): shrink viewport cleanly above keyboard!
+        htmlEl.style.height = `calc(100dvh - ${kbH}px)`;
+        htmlEl.style.maxHeight = `calc(100dvh - ${kbH}px)`;
+        bodyEl.style.height = `calc(100dvh - ${kbH}px)`;
+        bodyEl.style.maxHeight = `calc(100dvh - ${kbH}px)`;
+      } else {
+        bodyEl.style.paddingBottom = `${kbH + 24}px`;
+      }
+
+      // Also lift any position:fixed bottom bar containing the active input!
+      const el = getActiveEditable();
+      if (el) {
+        let cur = el;
+        while (cur && cur !== bodyEl && cur !== htmlEl) {
+          const st = getComputedStyle(cur);
+          if (st.position === 'fixed') {
+            const rect = cur.getBoundingClientRect();
+            if (rect.bottom > window.innerHeight - kbH - 12) {
+              saved.fixedLifted.push({ node: cur, prevTransform: cur.style.transform, prevTransition: cur.style.transition });
+              cur.style.transition = 'transform 0.16s ease';
+              cur.style.transform = `translateY(-${kbH}px)`;
+              break;
+            }
+          }
+          cur = cur.parentElement;
+        }
+        try { el.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); } catch (_) {}
+      }
+
+      liftedState = saved;
+    });
+  }
+
+  function removePageLift() {
+    if (!liftedState) return;
+    const htmlEl = document.documentElement;
+    const bodyEl = document.body;
+    if (htmlEl) {
+      htmlEl.style.height = liftedState.htmlHeight;
+      htmlEl.style.maxHeight = liftedState.htmlMaxHeight;
+    }
+    if (bodyEl) {
+      bodyEl.style.height = liftedState.bodyHeight;
+      bodyEl.style.maxHeight = liftedState.bodyMaxHeight;
+      bodyEl.style.paddingBottom = liftedState.bodyPaddingBottom;
+    }
+    for (const item of liftedState.fixedLifted) {
+      if (item.node && item.node.isConnected) {
+        item.node.style.transform = item.prevTransform;
+        item.node.style.transition = item.prevTransition;
+      }
+    }
+    liftedState = null;
+  }
+
   // ==================== VOICE CONTROL ====================
+  let miniBarOpen = false;
+  let lastUncertainWords = new Set();
+  let selectedInspectWord = null;
+  let vaultSearchQuery = '';
+
   async function toggleVoice() {
     if (voiceState === 'listening' || voiceState === 'processing') {
       await sendBg({ type: 'STOP_VOICE' });
@@ -473,7 +630,7 @@
     }
   }
 
-  function showStatus(msg, durationMs = 2600) {
+  function showStatus(msg, durationMs = 2400) {
     statusBanner = msg;
     renderStatusBar();
     if (statusBannerTimer) clearTimeout(statusBannerTimer);
@@ -487,9 +644,14 @@
 
   function setVoiceUI(state) {
     voiceState = state;
-    if (!ui.micBtn) return;
-    ui.micBtn.classList.toggle('listening', state === 'listening');
-    ui.micBtn.classList.toggle('processing', state === 'processing');
+    if (ui.micBtn) {
+      ui.micBtn.classList.toggle('listening', state === 'listening');
+      ui.micBtn.classList.toggle('processing', state === 'processing');
+    }
+    if (ui.miniMicBtn) {
+      ui.miniMicBtn.classList.toggle('listening', state === 'listening');
+      ui.miniMicBtn.classList.toggle('processing', state === 'processing');
+    }
     if (ui.pillMic) {
       ui.pillMic.classList.toggle('listening', state === 'listening');
       ui.pillMic.classList.toggle('processing', state === 'processing');
@@ -502,52 +664,107 @@
   }
 
   function setWaveLevel(level) {
-    if (!ui.waveBars) return;
     const clamped = Math.max(0, Math.min(1, level || 0));
     const multipliers = [0.55, 0.9, 1.0, 0.78, 0.45];
-    ui.waveBars.forEach((bar, i) => {
-      const h = voiceState === 'listening'
-        ? Math.max(4, Math.round(4 + clamped * 18 * multipliers[i]))
-        : 4;
-      bar.style.height = `${h}px`;
-    });
+    const applyBars = (bars) => {
+      if (!bars) return;
+      bars.forEach((bar, i) => {
+        const h = voiceState === 'listening'
+          ? Math.max(4, Math.round(4 + clamped * 18 * multipliers[i]))
+          : 4;
+        bar.style.height = `${h}px`;
+      });
+    };
+    applyBars(ui.waveBars);
+    applyBars(ui.miniWaveBars);
   }
 
   function engineDisplayName(code) {
     if (code === 'deepgram') return 'Nova-3 Live';
-    if (code === 'groq' || String(code).startsWith('whisper')) return 'Whisper Turbo';
-    return 'Instant Free';
+    if (code === 'groq' || String(code).startsWith('whisper')) return 'Whisper AI';
+    return 'Browser Mic';
   }
 
   function renderStatusBar() {
-    if (!ui.statusText) return;
+    let text = '';
+    let cls = 'vx-status-text';
+
     if (statusBanner) {
-      ui.statusText.textContent = statusBanner;
-      ui.statusText.className = 'vx-status-text banner';
-      return;
-    }
-    if (voiceState === 'processing') {
-      ui.statusText.textContent = 'AI cleaning & matching your accent...';
-      ui.statusText.className = 'vx-status-text processing';
-      return;
-    }
-    if (voiceState === 'listening') {
+      text = statusBanner;
+      cls = 'vx-status-text banner';
+    } else if (voiceState === 'processing') {
+      text = '✨ AI matching your accent...';
+      cls = 'vx-status-text processing';
+    } else if (voiceState === 'listening') {
       if (interimText) {
-        ui.statusText.textContent = interimText;
-        ui.statusText.className = 'vx-status-text interim';
+        text = interimText;
+        cls = 'vx-status-text interim';
+      } else if (voiceEngineLabel === 'groq') {
+        const isManual = Number(settings.autoStopSilenceSec || 0) === 0;
+        text = isManual
+          ? 'Listening (Whisper AI · Manual) — pause freely, tap Mic when done'
+          : `Listening (Whisper AI) — speak freely, pause ${settings.autoStopSilenceSec}s or tap Mic`;
+        cls = 'vx-status-text listening';
       } else {
-        const hint = voiceEngineLabel === 'groq'
-          ? 'Listening (Whisper Turbo) — pause or tap Mic to insert'
-          : `Listening (${engineDisplayName(voiceEngineLabel)}) — speak naturally...`;
-        ui.statusText.textContent = hint;
-        ui.statusText.className = 'vx-status-text listening';
+        text = `Listening (${engineDisplayName(voiceEngineLabel)}) — speak naturally...`;
+        cls = 'vx-status-text listening';
       }
+    } else {
+      const badge = engineDisplayName(settings.resolvedEngine);
+      const aiTag = settings.hasGroqKey && settings.aiProofreadEnabled ? ' + AI Brain' : '';
+      text = `Ready · ${badge}${aiTag}`;
+    }
+
+    if (ui.statusText) {
+      ui.statusText.textContent = text;
+      ui.statusText.className = cls;
+    }
+    if (ui.miniStatus) {
+      ui.miniStatus.textContent = text;
+      ui.miniStatus.className = cls;
+    }
+  }
+
+  // ==================== LIVE TEXT MIRROR (SEE YOUR WORDS EVEN ON TALL SITES + TAP ANY WORD TO FIX!) ====================
+  function updateLiveMirror() {
+    if (!ui.mirrorBar) return;
+    const el = getActiveEditable();
+    let snippet = '';
+    if (el && !(el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'password')) {
+      snippet = getContextBeforeCursor();
+    }
+    const source = lastDictatedText || snippet;
+    if (!source || !source.trim()) {
+      ui.mirrorBar.classList.add('hidden');
       return;
     }
-    const badge = engineDisplayName(settings.resolvedEngine);
-    const aiTag = settings.hasGroqKey && settings.aiProofreadEnabled ? ' + AI Brain' : '';
-    ui.statusText.textContent = `Ready · ${badge}${aiTag}`;
-    ui.statusText.className = 'vx-status-text';
+
+    ui.mirrorBar.classList.remove('hidden');
+    ui.mirrorBar.innerHTML = '';
+
+    const label = document.createElement('span');
+    label.className = 'vx-mirror-lbl';
+    label.textContent = lastDictatedText ? 'Tap any word to fix:' : 'Live box:';
+    ui.mirrorBar.appendChild(label);
+
+    const words = source.trim().slice(-140).split(/\s+/);
+    for (const w of words) {
+      const bare = w.replace(/^[^a-zA-Z0-9']+|[^a-zA-Z0-9']+$/g, '');
+      const span = document.createElement('button');
+      span.type = 'button';
+      const isUnsure = bare && lastUncertainWords.has(bare.toLowerCase());
+      const isSelected = selectedInspectWord && bare && selectedInspectWord.toLowerCase() === bare.toLowerCase();
+      span.className = 'vx-mirror-word' + (isUnsure ? ' unsure' : '') + (isSelected ? ' selected' : '');
+      span.textContent = w;
+      span.title = isUnsure ? 'AI is unsure about this word — tap for sound-alike options!' : 'Tap to swap & teach this word';
+      span.addEventListener('click', () => {
+        if (!bare) return;
+        selectedInspectWord = (selectedInspectWord === bare) ? null : bare;
+        updateLiveMirror();
+        updateSuggestionsBar();
+      });
+      ui.mirrorBar.appendChild(span);
+    }
   }
 
   // ==================== BUILD SHADOW DOM UI (ULTRA-LAZY ZERO-LAG!) ====================
@@ -571,15 +788,32 @@
     rootContainer = document.createElement('div');
     rootContainer.className = 'vx-root';
     rootContainer.innerHTML = `
-      <!-- Subtle Floating Launcher Pill (Only 5 DOM nodes on idle tabs!) -->
+      <!-- Subtle Floating Launcher Pill (Tiny DOM on idle tabs!) -->
       <div class="vx-launcher" id="vx-launcher" title="Open VoxKey AI Keyboard (Alt+Shift+K)">
-        <button class="vx-pill-btn vx-pill-kb" id="vx-pill-open" type="button" title="Open On-Screen Keyboard">
+        <button class="vx-pill-btn vx-pill-kb" id="vx-pill-open" type="button" title="Open Full On-Screen Keyboard">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M8 12h.01M12 12h.01M16 12h.01M7 16h10"/></svg>
         </button>
         <div class="vx-pill-sep"></div>
-        <button class="vx-pill-btn vx-pill-mic" id="vx-pill-mic" type="button" title="Quick Voice Dictation (Alt+Shift+V)">
+        <button class="vx-pill-btn vx-pill-mic" id="vx-pill-mic" type="button" title="Quick Voice Mode (Types without opening full keyboard! Alt+Shift+V)">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
         </button>
+      </div>
+
+      <!-- Compact Top-Center Mini Voice Bar (Never covers bottom chat bars!) -->
+      <div class="vx-minibar hidden" id="vx-minibar">
+        <div class="vx-mini-top">
+          <button class="vx-mic-btn" id="vx-mini-mic" type="button" title="Start / Stop Voice">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>
+            <span class="vx-wave" id="vx-mini-wave"><i></i><i></i><i></i><i></i><i></i></span>
+          </button>
+          <div class="vx-status-wrap">
+            <div class="vx-status-text" id="vx-mini-status">Ready</div>
+          </div>
+          <button class="vx-chip-toggle" id="vx-mini-pause" type="button" title="Switch Pause Auto-Send vs Manual Tap"></button>
+          <button class="vx-icon-btn" id="vx-mini-open-kb" type="button" title="Open Full On-Screen Keyboard">⌨</button>
+          <button class="vx-icon-btn vx-close-btn" id="vx-mini-close" type="button" title="Close Mini Voice Bar">✕</button>
+        </div>
+        <div class="vx-mini-chips hidden" id="vx-mini-chips"></div>
       </div>
     `;
     shadow.appendChild(rootContainer);
@@ -587,17 +821,102 @@
     ui = {
       launcher: shadow.getElementById('vx-launcher'),
       pillOpen: shadow.getElementById('vx-pill-open'),
-      pillMic: shadow.getElementById('vx-pill-mic')
+      pillMic: shadow.getElementById('vx-pill-mic'),
+      miniBar: shadow.getElementById('vx-minibar'),
+      miniMicBtn: shadow.getElementById('vx-mini-mic'),
+      miniWaveBars: Array.from(shadow.querySelectorAll('#vx-mini-wave i')),
+      miniStatus: shadow.getElementById('vx-mini-status'),
+      miniPauseBtn: shadow.getElementById('vx-mini-pause'),
+      miniOpenKb: shadow.getElementById('vx-mini-open-kb'),
+      miniClose: shadow.getElementById('vx-mini-close'),
+      miniChips: shadow.getElementById('vx-mini-chips')
     };
 
     ui.launcher.addEventListener('pointerdown', (e) => e.preventDefault());
+    ui.miniBar.addEventListener('pointerdown', (e) => e.preventDefault());
+
     ui.pillOpen.addEventListener('click', () => openKeyboard());
     ui.pillMic.addEventListener('click', () => {
-      if (!isOpen) openKeyboard();
+      // Tap corner mic -> sleek Mini Voice Bar (never covers bottom chat bar!)
+      if (!isOpen) openMiniBar();
       toggleVoice();
     });
 
+    ui.miniMicBtn.addEventListener('click', () => toggleVoice());
+    ui.miniOpenKb.addEventListener('click', () => {
+      closeMiniBar();
+      openKeyboard();
+    });
+    ui.miniClose.addEventListener('click', async () => {
+      if (voiceState === 'listening' || voiceState === 'processing') {
+        await sendBg({ type: 'STOP_VOICE' });
+      }
+      closeMiniBar();
+    });
+    ui.miniPauseBtn.addEventListener('click', () => togglePauseMode());
+
     syncToolbarState();
+  }
+
+  async function togglePauseMode() {
+    const cur = Number(settings.autoStopSilenceSec || 0);
+    const next = cur === 0 ? 3.2 : 0;
+    settings.autoStopSilenceSec = next;
+    syncToolbarState();
+    await sendBg({ type: 'UPDATE_SETTINGS', partial: { autoStopSilenceSec: next } });
+    showStatus(next === 0 ? 'Manual Mode — pause as long as you want, tap Mic to send!' : 'Auto-Send Mode — sends after 3.2s pause', 2600);
+  }
+
+  function openMiniBar() {
+    createUI();
+    miniBarOpen = true;
+    ui.miniBar.classList.remove('hidden');
+    syncToolbarState();
+    renderStatusBar();
+    renderMiniChips();
+  }
+
+  function closeMiniBar() {
+    miniBarOpen = false;
+    if (ui.miniBar) ui.miniBar.classList.add('hidden');
+  }
+
+  function renderMiniChips() {
+    if (!ui.miniChips) return;
+    ui.miniChips.innerHTML = '';
+    if (!lastSuggestions || lastSuggestions.length === 0) {
+      ui.miniChips.classList.add('hidden');
+      return;
+    }
+    ui.miniChips.classList.remove('hidden');
+    for (const s of lastSuggestions.slice(0, 4)) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = s.kind === 'uncertain' ? 'vx-sug-chip vx-sug-warn' : 'vx-sug-chip vx-sug-fix';
+      btn.textContent = s.kind === 'uncertain' ? `⚠️ ${s.label}` : s.label;
+      btn.title = 'Tap once to swap in your text box AND teach Accent Memory forever!';
+      btn.addEventListener('click', async () => {
+        await applyWordFixAndLearn(s.wrong, s.right);
+      });
+      ui.miniChips.appendChild(btn);
+    }
+  }
+
+  async function applyWordFixAndLearn(wrong, right) {
+    replaceRecentPhrase(wrong, right);
+    if (lastDictatedText) {
+      const re = new RegExp(`\\b${wrong.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i');
+      lastDictatedText = lastDictatedText.replace(re, right);
+    }
+    lastUncertainWords.delete(String(wrong).toLowerCase());
+    lastSuggestions = lastSuggestions.filter(x => x.wrong.toLowerCase() !== String(wrong).toLowerCase());
+    selectedInspectWord = null;
+    const res = await sendBg({ type: 'LEARN_CORRECTION', wrong, right });
+    if (res && res.settings) settings = res.settings;
+    showStatus(`Learned forever: "${wrong}" → "${right}"`, 2800);
+    updateLiveMirror();
+    updateSuggestionsBar();
+    renderMiniChips();
   }
 
   function ensurePanelBuilt() {
@@ -621,6 +940,7 @@
           </div>
 
           <div class="vx-top-right">
+            <button class="vx-chip-toggle" id="vx-pause-btn" type="button" title="Switch Pause Auto-Send (3.2s) vs Manual Tap (never cuts you off!)"></button>
             <div class="vx-mode-group" title="AI Dictation Output Mode">
               <button class="vx-mode-btn" data-mode="exact" type="button">Exact</button>
               <button class="vx-mode-btn" data-mode="clean" type="button">Clean</button>
@@ -630,7 +950,7 @@
             <div class="vx-nav-tabs">
               <button class="vx-tab-btn active" data-tab="keys" type="button" title="On-Screen Keyboard">Keys</button>
               <button class="vx-tab-btn" data-tab="snippets" type="button" title="1-Tap Quick Phrases">Snippets</button>
-              <button class="vx-tab-btn" data-tab="history" type="button" title="Dictation Recovery Vault">Vault</button>
+              <button class="vx-tab-btn" data-tab="history" type="button" title="250-Item Searchable Recovery Vault">Vault</button>
               <button class="vx-tab-btn" data-tab="teach" type="button" title="Teach Accent Memory">Teach</button>
             </div>
             <button class="vx-icon-btn" id="vx-dock-btn" type="button" title="Switch Docked / Floating Window">◫</button>
@@ -639,6 +959,10 @@
           </div>
         </div>
 
+        <!-- Live Text Mirror (Always see your words + tap ANY word to swap & teach!) -->
+        <div class="vx-mirror-bar hidden" id="vx-mirror-bar"></div>
+
+        <!-- Smart Suggestions & Unsure-Word Fix Strip -->
         <div class="vx-suggest-bar" id="vx-suggest-bar"></div>
 
         <div class="vx-body" id="vx-body">
@@ -657,12 +981,14 @@
       micBtn: shadow.getElementById('vx-mic-btn'),
       waveBars: Array.from(shadow.querySelectorAll('#vx-wave i')),
       statusText: shadow.getElementById('vx-status-text'),
+      pauseBtn: shadow.getElementById('vx-pause-btn'),
       modeBtns: Array.from(shadow.querySelectorAll('.vx-mode-btn')),
       eslBtn: shadow.getElementById('vx-esl-btn'),
       tabBtns: Array.from(shadow.querySelectorAll('.vx-tab-btn')),
       dockBtn: shadow.getElementById('vx-dock-btn'),
       settingsBtn: shadow.getElementById('vx-settings-btn'),
       closeBtn: shadow.getElementById('vx-close-btn'),
+      mirrorBar: shadow.getElementById('vx-mirror-bar'),
       suggestBar: shadow.getElementById('vx-suggest-bar'),
       views: {
         keys: shadow.getElementById('vx-view-keys'),
@@ -680,6 +1006,7 @@
     });
 
     ui.micBtn.addEventListener('click', () => toggleVoice());
+    ui.pauseBtn.addEventListener('click', () => togglePauseMode());
     ui.closeBtn.addEventListener('click', () => closeKeyboard());
     ui.settingsBtn.addEventListener('click', () => sendBg({ type: 'OPEN_OPTIONS' }));
 
@@ -743,13 +1070,24 @@
     syncToolbarState();
     applyDockMode();
     updateSuggestionsBar();
+    updateLiveMirror();
   }
 
   function syncToolbarState() {
     if (ui.launcher) {
       ui.launcher.classList.toggle('hidden', isOpen || !settings.showLauncherPill);
     }
+    const isManual = Number(settings.autoStopSilenceSec || 0) === 0;
+    const pauseLabel = isManual ? '✋ Manual' : `⏱ ${settings.autoStopSilenceSec}s`;
+    if (ui.miniPauseBtn) {
+      ui.miniPauseBtn.textContent = pauseLabel;
+      ui.miniPauseBtn.classList.toggle('active', isManual);
+    }
     if (!panelBuilt) return;
+    if (ui.pauseBtn) {
+      ui.pauseBtn.textContent = pauseLabel;
+      ui.pauseBtn.classList.toggle('active', isManual);
+    }
     if (ui.modeBtns) ui.modeBtns.forEach((b) => b.classList.toggle('active', b.dataset.mode === settings.aiMode));
     if (ui.eslBtn) ui.eslBtn.classList.toggle('active', Boolean(settings.eslRescueEnabled));
     if (ui.panel) {
@@ -764,6 +1102,7 @@
     ui.panel.classList.toggle('floating', isFloat);
     ui.panel.classList.toggle('docked', !isFloat);
     if (isFloat) {
+      removePageLift();
       if (floatPos.x !== null) {
         ui.panel.style.left = `${floatPos.x}px`;
         ui.panel.style.top = `${floatPos.y}px`;
@@ -775,7 +1114,7 @@
         ui.panel.style.bottom = '20px';
         ui.panel.style.transform = 'translateX(-50%)';
       }
-      ui.dockBtn.title = 'Dock Full-Width at Bottom';
+      ui.dockBtn.title = 'Dock Full-Width at Bottom (Auto-Lifts Chat Bar)';
     } else {
       ui.panel.style.left = '0';
       ui.panel.style.right = '0';
@@ -783,10 +1122,12 @@
       ui.panel.style.bottom = '0';
       ui.panel.style.transform = 'none';
       ui.dockBtn.title = 'Switch to Floating Compact Window';
+      if (isOpen) applyPageLift();
     }
   }
 
   function openKeyboard() {
+    closeMiniBar();
     ensurePanelBuilt();
     isOpen = true;
     ui.panel.classList.remove('hidden');
@@ -798,10 +1139,13 @@
     }
     renderStatusBar();
     updateSuggestionsBar();
+    updateLiveMirror();
+    applyPageLift();
   }
 
   function closeKeyboard() {
     isOpen = false;
+    removePageLift();
     if (ui.panel) ui.panel.classList.add('hidden');
     if (ui.launcher) ui.launcher.classList.toggle('hidden', !settings.showLauncherPill);
   }
@@ -816,27 +1160,71 @@
     if (tab === 'teach') renderTeachView();
   }
 
-  // ==================== SMART SUGGESTIONS & FIX BAR ====================
+  // ==================== SMART SUGGESTIONS & UNSURE-WORD FIX BAR ====================
   function updateSuggestionsBar() {
     if (!ui.suggestBar) return;
     ui.suggestBar.innerHTML = '';
 
-    // Mode A: Voice suggestions right after dictation!
+    // Mode 0: User tapped a specific word in the Live Text Mirror to swap & teach it!
+    if (selectedInspectWord) {
+      const w = selectedInspectWord;
+      const lbl = document.createElement('span');
+      lbl.className = 'vx-inspect-lbl';
+      lbl.textContent = `Swap "${w}" →`;
+      ui.suggestBar.appendChild(lbl);
+
+      // Combine AI suggestions + local sound-alikes for this word
+      const alts = new Set();
+      for (const s of lastSuggestions) {
+        if (s.wrong.toLowerCase() === w.toLowerCase()) alts.add(s.right);
+      }
+      for (const a of Engine.findAltsForWord(w, settings.personalWords)) alts.add(a);
+
+      for (const alt of Array.from(alts).slice(0, 4)) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'vx-sug-chip vx-sug-fix';
+        btn.textContent = alt;
+        btn.addEventListener('click', () => applyWordFixAndLearn(w, alt));
+        ui.suggestBar.appendChild(btn);
+      }
+
+      const customBtn = document.createElement('button');
+      customBtn.type = 'button';
+      customBtn.className = 'vx-sug-chip vx-sug-action';
+      customBtn.textContent = '✏️ Type Right Word';
+      customBtn.addEventListener('click', () => {
+        switchTab('teach');
+        if (ui.teachWrongInput) {
+          ui.teachWrongInput.value = w;
+          const rightEl = ui.views.teach.querySelector('#vx-teach-right');
+          if (rightEl) rightEl.focus();
+        }
+      });
+      ui.suggestBar.appendChild(customBtn);
+
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'vx-sug-chip vx-sug-muted';
+      cancelBtn.textContent = '✕';
+      cancelBtn.addEventListener('click', () => {
+        selectedInspectWord = null;
+        updateLiveMirror();
+        updateSuggestionsBar();
+      });
+      ui.suggestBar.appendChild(cancelBtn);
+      return;
+    }
+
+    // Mode A: Voice unsure-word & alternate suggestions right after dictation!
     if (lastSuggestions.length > 0 || lastDictatedText) {
       for (const s of lastSuggestions) {
         const btn = document.createElement('button');
         btn.type = 'button';
-        btn.className = 'vx-sug-chip vx-sug-fix';
-        btn.textContent = s.label;
-        btn.title = 'Tap to swap in your text box AND teach Accent Memory!';
-        btn.addEventListener('click', async () => {
-          replaceRecentPhrase(s.wrong, s.right);
-          const res = await sendBg({ type: 'LEARN_CORRECTION', wrong: s.wrong, right: s.right });
-          if (res && res.settings) settings = res.settings;
-          lastSuggestions = [];
-          showStatus(`Learned forever: "${s.wrong}" → "${s.right}"`, 3000);
-          updateSuggestionsBar();
-        });
+        btn.className = s.kind === 'uncertain' ? 'vx-sug-chip vx-sug-warn' : 'vx-sug-chip vx-sug-fix';
+        btn.textContent = s.kind === 'uncertain' ? `⚠️ ${s.label}` : s.label;
+        btn.title = 'Tap once to swap in your text box AND teach Accent Memory forever!';
+        btn.addEventListener('click', () => applyWordFixAndLearn(s.wrong, s.right));
         ui.suggestBar.appendChild(btn);
       }
 
@@ -866,7 +1254,8 @@
             if (res && res.ok && res.text) {
               replaceRecentPhrase(lastDictatedText, res.text);
               lastDictatedText = res.text;
-              showStatus('Polished!', 2000);
+              updateLiveMirror();
+              showStatus('✨ Polished!', 1800);
             } else {
               showStatus(res?.message || 'Could not polish right now', 2500);
             }
@@ -883,7 +1272,9 @@
             deleteBackChars(lastDictatedText.length + 1);
             lastDictatedText = '';
             lastSuggestions = [];
+            lastUncertainWords.clear();
             showStatus('Removed last dictation', 1500);
+            updateLiveMirror();
             updateSuggestionsBar();
           }
         });
@@ -910,7 +1301,6 @@
       ui.suggestBar.appendChild(btn);
     }
 
-    // Quick utility pills on right side of suggestion bar
     const spacer = document.createElement('div');
     spacer.style.flex = '1';
     ui.suggestBar.appendChild(spacer);
@@ -1085,37 +1475,78 @@
     const wrap = ui.views.history;
     wrap.innerHTML = '';
     const hist = settings.history || [];
-    if (hist.length === 0) {
-      wrap.innerHTML = '<div class="vx-empty">Your spoken dictations will automatically appear here so you never lose a word.</div>';
-      return;
-    }
+
+    const bar = document.createElement('div');
+    bar.className = 'vx-vault-bar';
+    bar.innerHTML = `
+      <input type="text" id="vx-vault-search" class="vx-input" placeholder="Search your saved Vault (${hist.length} / 250 saved)..." />
+      <button type="button" id="vx-vault-copy-all" class="vx-mini-btn">Copy All</button>
+      <button type="button" id="vx-vault-clear" class="vx-mini-btn vx-mini-danger">Clear</button>
+    `;
+    const searchEl = bar.querySelector('#vx-vault-search');
+    searchEl.value = vaultSearchQuery;
+    wrap.appendChild(bar);
 
     const listEl = document.createElement('div');
     listEl.className = 'vx-hist-list';
-    for (const item of hist.slice(0, 20)) {
-      const row = document.createElement('div');
-      row.className = 'vx-hist-item';
-      const time = new Date(item.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-      row.innerHTML = `
-        <div class="vx-hist-text"></div>
-        <div class="vx-hist-actions">
-          <span class="vx-hist-meta">${time} · ${engineDisplayName(item.engine)}</span>
-          <button type="button" class="vx-mini-btn vx-h-ins">Insert</button>
-          <button type="button" class="vx-mini-btn vx-h-copy">Copy</button>
-        </div>
-      `;
-      row.querySelector('.vx-hist-text').textContent = item.text;
-      row.querySelector('.vx-h-ins').addEventListener('click', () => {
-        insertTextAtTarget(item.text, { smartSpace: true });
-        showStatus('Re-inserted from Vault!', 1600);
-      });
-      row.querySelector('.vx-h-copy').addEventListener('click', () => {
-        copyToClipboard(item.text);
-        showStatus('Copied to clipboard!', 1600);
-      });
-      listEl.appendChild(row);
-    }
     wrap.appendChild(listEl);
+
+    function populate() {
+      listEl.innerHTML = '';
+      const q = vaultSearchQuery.trim().toLowerCase();
+      const filtered = q ? hist.filter(h => String(h.text || '').toLowerCase().includes(q)) : hist;
+      if (filtered.length === 0) {
+        listEl.innerHTML = `<div class="vx-empty">${hist.length === 0 ? 'Your spoken dictations (up to 250!) will automatically save here so you never lose a word.' : 'No matching dictations found.'}</div>`;
+        return;
+      }
+
+      for (const item of filtered.slice(0, 120)) {
+        const row = document.createElement('div');
+        row.className = 'vx-hist-item';
+        const d = new Date(item.ts);
+        const time = d.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ' ' + d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        row.innerHTML = `
+          <div class="vx-hist-text"></div>
+          <div class="vx-hist-actions">
+            <span class="vx-hist-meta">${time} · ${engineDisplayName(item.engine)}</span>
+            <button type="button" class="vx-mini-btn vx-h-ins">Insert</button>
+            <button type="button" class="vx-mini-btn vx-h-copy">Copy</button>
+          </div>
+        `;
+        row.querySelector('.vx-hist-text').textContent = item.text;
+        row.querySelector('.vx-h-ins').addEventListener('click', () => {
+          insertTextAtTarget(item.text, { smartSpace: true });
+          showStatus('Re-inserted from Vault!', 1600);
+        });
+        row.querySelector('.vx-h-copy').addEventListener('click', () => {
+          copyToClipboard(item.text);
+          showStatus('Copied to clipboard!', 1600);
+        });
+        listEl.appendChild(row);
+      }
+    }
+
+    searchEl.addEventListener('input', () => {
+      vaultSearchQuery = searchEl.value;
+      populate();
+    });
+    bar.querySelector('#vx-vault-copy-all').addEventListener('click', () => {
+      if (hist.length === 0) return;
+      const all = hist.map(h => h.text).join('\n\n');
+      copyToClipboard(all);
+      showStatus(`Copied all ${hist.length} Vault items!`, 2000);
+    });
+    bar.querySelector('#vx-vault-clear').addEventListener('click', async () => {
+      if (hist.length === 0) return;
+      const res = await sendBg({ type: 'CLEAR_HISTORY' });
+      if (res && res.settings) settings = res.settings;
+      else settings.history = [];
+      vaultSearchQuery = '';
+      renderHistory();
+      showStatus('Vault cleared.', 1600);
+    });
+
+    populate();
   }
 
   function renderTeachView() {
@@ -1126,9 +1557,9 @@
           <div class="vx-teach-title">Fix a Misheard Word Forever</div>
           <div class="vx-teach-sub">Whenever the mic hears the wrong word, save it here once. VoxKey remembers it automatically!</div>
           <div class="vx-teach-row">
-            <input type="text" id="vx-teach-wrong" class="vx-input" placeholder="What mic heard (e.g. axe scent)" />
+            <input type="text" id="vx-teach-wrong" class="vx-input" placeholder="What mic heard (e.g. payment)" />
             <span class="vx-arrow">→</span>
-            <input type="text" id="vx-teach-right" class="vx-input" placeholder="What you meant (e.g. accent)" />
+            <input type="text" id="vx-teach-right" class="vx-input" placeholder="What you meant (e.g. pivot)" />
             <button type="button" id="vx-teach-save" class="vx-primary-btn">Save & Fix</button>
           </div>
         </div>
@@ -1136,7 +1567,7 @@
           <div class="vx-teach-title">Boost a Personal Word (${(settings.personalWords || []).length} saved)</div>
           <div class="vx-teach-sub">Add names, slang, or work words so the AI listens for them first.</div>
           <div class="vx-teach-row">
-            <input type="text" id="vx-word-input" class="vx-input" placeholder="e.g. TradingView, CADCHF, your name..." />
+            <input type="text" id="vx-word-input" class="vx-input" placeholder="e.g. TradingView, pivot, Vault, your name..." />
             <button type="button" id="vx-word-add" class="vx-primary-btn">Add Word</button>
           </div>
         </div>
@@ -1156,12 +1587,9 @@
         showStatus('Fill in both boxes first!', 2000);
         return;
       }
-      replaceRecentPhrase(wrong, right);
-      const res = await sendBg({ type: 'LEARN_CORRECTION', wrong, right });
-      if (res && res.settings) settings = res.settings;
+      await applyWordFixAndLearn(wrong, right);
       ui.teachWrongInput.value = '';
       rightInput.value = '';
-      showStatus(`Learned forever: "${wrong}" → "${right}"`, 3000);
       switchTab('keys');
     });
 
@@ -1201,7 +1629,8 @@
     }
 
     if (msg.type === 'TOGGLE_VOICE') {
-      if (!isOpen) openKeyboard();
+      // If full keyboard is closed, show sleek Top-Center Mini Voice Bar so bottom chat bar stays 100% visible!
+      if (!isOpen) openMiniBar();
       toggleVoice();
       return;
     }
@@ -1255,12 +1684,25 @@
         lastDictatedText = text;
         lastDictatedRaw = msg.raw || text;
         lastSuggestions = msg.suggestions || [];
-        if (msg.historyEntry) {
-          settings.history = [msg.historyEntry, ...(settings.history || [])].slice(0, 50);
+        selectedInspectWord = null;
+        lastUncertainWords = new Set();
+        for (const s of lastSuggestions) {
+          if (s.kind === 'uncertain' && s.wrong) lastUncertainWords.add(String(s.wrong).toLowerCase());
         }
-        const badge = msg.aiPolished ? '✨ AI Accent-Fixed' : `✓ ${engineDisplayName(msg.engine)}`;
-        showStatus(badge, 2000);
+        if (msg.historyEntry) {
+          settings.history = [msg.historyEntry, ...(settings.history || [])].slice(0, 250);
+        }
+        // Only show a clean subtle badge when AI actually polished or spotted an unsure word — NEVER flash noisy "Instant Free"!
+        if (lastUncertainWords.size > 0) {
+          showStatus('⚠️ Tap highlighted word option below if needed', 3000);
+        } else if (msg.aiPolished) {
+          showStatus('✨ AI Accent-Fixed', 1600);
+        } else {
+          renderStatusBar();
+        }
+        updateLiveMirror();
         updateSuggestionsBar();
+        renderMiniChips();
         if (activeTab === 'history') renderHistory();
       }
     }
@@ -1492,6 +1934,62 @@
         border-radius: 7px; padding: 8px 13px; font-size: 12.5px; font-weight: 600; cursor: pointer; white-space: nowrap;
       }
       .vx-primary-btn:hover { background: #1d4ed8; }
+
+      .vx-minibar {
+        pointer-events: auto;
+        position: fixed;
+        top: 14px;
+        left: 50%;
+        transform: translateX(-50%);
+        width: min(640px, calc(100vw - 24px));
+        background: rgba(15, 23, 42, 0.96);
+        color: #f1f5f9;
+        border: 1px solid rgba(96, 165, 250, 0.45);
+        border-radius: 14px;
+        padding: 8px 10px;
+        box-shadow: 0 14px 36px rgba(0, 0, 0, 0.58);
+        backdrop-filter: blur(14px);
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+      .vx-mini-top { display: flex; align-items: center; gap: 8px; }
+      .vx-mini-chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding-top: 4px; border-top: 1px solid rgba(148, 163, 184, 0.16); }
+
+      .vx-mirror-bar {
+        display: flex; align-items: center; gap: 4px; flex-wrap: nowrap;
+        overflow-x: auto; padding: 5px 8px; margin-top: 5px;
+        background: rgba(11, 17, 32, 0.85);
+        border: 1px solid rgba(148, 163, 184, 0.16);
+        border-radius: 8px; scrollbar-width: none;
+      }
+      .vx-mirror-bar::-webkit-scrollbar { display: none; }
+      .vx-mirror-lbl { font-size: 11px; font-weight: 700; color: #64748b; text-transform: uppercase; letter-spacing: 0.3px; margin-right: 4px; white-space: nowrap; }
+      .vx-mirror-word {
+        appearance: none; border: 1px solid transparent; background: transparent; color: #e2e8f0;
+        padding: 2px 5px; border-radius: 5px; font-size: 13px; cursor: pointer; white-space: nowrap;
+      }
+      .vx-mirror-word:hover { background: rgba(59, 130, 246, 0.25); color: #fff; }
+      .vx-mirror-word.unsure {
+        background: rgba(245, 158, 11, 0.2);
+        border-color: rgba(251, 191, 36, 0.65);
+        color: #fde68a;
+        font-weight: 600;
+      }
+      .vx-mirror-word.selected { background: #2563eb; color: #fff; border-color: #60a5fa; }
+
+      .vx-inspect-lbl { font-size: 12px; font-weight: 700; color: #93c5fd; white-space: nowrap; margin-right: 2px; }
+      .vx-sug-warn {
+        background: rgba(245, 158, 11, 0.22) !important;
+        border-color: rgba(251, 191, 36, 0.65) !important;
+        color: #fde68a !important;
+        font-weight: 600;
+      }
+      .vx-sug-warn:hover { background: rgba(245, 158, 11, 0.38) !important; color: #fff !important; }
+
+      .vx-vault-bar { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; }
+      .vx-mini-danger { background: rgba(239, 68, 68, 0.18) !important; border-color: rgba(248, 113, 113, 0.35) !important; color: #fca5a5 !important; }
+      .vx-mini-danger:hover { background: #dc2626 !important; color: #fff !important; }
 
       @keyframes vx-pulse {
         0% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.65); }

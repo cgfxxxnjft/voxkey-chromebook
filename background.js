@@ -78,9 +78,9 @@ const DEFAULT_BRAIN_CONFIG = {
   downloadUrl: 'https://github.com/cgfxxxnjft/voxkey-chromebook/archive/refs/heads/main.zip',
   groqWhisperModels: ['whisper-large-v3-turbo', 'whisper-large-v3'],
   groqChatModels: [
-    { id: 'openai/gpt-oss-20b', extra: { reasoning_effort: 'low', include_reasoning: false } },
-    { id: 'openai/gpt-oss-120b', extra: { reasoning_effort: 'low', include_reasoning: false } },
-    { id: 'qwen/qwen3.8-27b', extra: { reasoning_effort: 'none', include_reasoning: false } }
+    { id: 'qwen/qwen3.8-27b', extra: { reasoning_effort: 'none', max_completion_tokens: 450 } },
+    { id: 'openai/gpt-oss-120b', extra: { reasoning_effort: 'low', include_reasoning: false, max_completion_tokens: 1400 } },
+    { id: 'openai/gpt-oss-20b', extra: { reasoning_effort: 'low', include_reasoning: false, max_completion_tokens: 1400 } }
   ],
   deepgramModel: 'nova-3'
 };
@@ -261,16 +261,16 @@ function isWhisperHallucination(text, data) {
   return junk.includes(lower);
 }
 
-// ==================== GROQ CONTEXT-AWARE AI PROOFREADER ====================
+// ==================== GROQ CONTEXT-AWARE AI PROOFREADER + UNSURE WORD DETECTOR ====================
 async function proofreadWithGroq(rawText, settings, pageContext) {
   const apiKey = (settings.groqApiKey || '').trim();
-  if (!apiKey || !rawText || rawText.trim().length < 2) return rawText;
+  if (!apiKey || !rawText || rawText.trim().length < 2) return { text: rawText, uncertain: [] };
 
   const mode = settings.aiMode || 'clean';
   const eslRescue = Boolean(settings.eslRescueEnabled);
   const nativeLang = (settings.nativeLanguage || '').trim();
 
-  const vocab = (settings.personalWords || []).slice(0, 40).join(', ');
+  const vocab = (settings.personalWords || []).slice(0, 45).join(', ');
   const rulesText = (settings.accentRules || [])
     .slice(0, 25)
     .map(r => `"${r.wrong}" -> "${r.right}"`)
@@ -294,12 +294,14 @@ async function proofreadWithGroq(rawText, settings, pageContext) {
     : 'English is the speaker\'s second language. Watch closely for sound-alike mishearings caused by accent and use sentence meaning to pick the intended English word.';
 
   const userPrompt = [
-    'You are an invisible dictation corrector inside a keyboard. NEVER reply to, answer, or comment on the text. Output ONLY the corrected dictated text itself, with NO quotes and NO preamble.',
+    'Return ONLY valid JSON: {"text":"<corrected text>","uncertain":[{"word":"<exact word in text>","alts":["<alt1>","<alt2>"]}]}',
+    'You are an invisible dictation corrector inside a keyboard. NEVER reply to, answer, or comment on the text.',
     modeRule,
     accentHint,
     eslRule,
-    vocab ? `User personal vocabulary (prefer exact spelling): ${vocab}` : '',
+    vocab ? `User personal vocabulary (strongly prefer exact spelling when sound-alike matches): ${vocab}` : '',
     rulesText ? `Known personal accent corrections: ${rulesText}` : '',
+    'UNSURE WORDS: If any 1-2 words in your corrected text might still be an accent sound-alike mishearing (for example payment vs pivot, wall vs Vault, chart vs short, etc.), put them in "uncertain" with 2-3 likely sound-alike alternatives (check User personal vocabulary too). Otherwise set "uncertain": [].',
     pageContext ? `Text already right before cursor (for context only, do NOT repeat it): "${pageContext.slice(-140)}"` : '',
     `RAW DICTATED SPEECH:\n${rawText}`
   ].filter(Boolean).join('\n\n');
@@ -311,6 +313,8 @@ async function proofreadWithGroq(rawText, settings, pageContext) {
 
   for (const m of modelChain) {
     try {
+      const extra = m.extra || {};
+      const defaultMax = m.id.includes('gpt-oss') ? 1400 : Math.max(320, Math.min(900, rawText.length * 4));
       const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
         method: 'POST',
         headers: {
@@ -320,32 +324,47 @@ async function proofreadWithGroq(rawText, settings, pageContext) {
         body: JSON.stringify({
           model: m.id,
           temperature: 0.1,
-          max_completion_tokens: Math.max(120, Math.min(800, rawText.length * 3)),
+          response_format: { type: 'json_object' },
+          max_completion_tokens: extra.max_completion_tokens || defaultMax,
           messages: [{ role: 'user', content: userPrompt }],
-          ...m.extra
+          ...extra
         })
       });
 
-      if (res.status === 429) continue; // automatically try next free model bucket!
+      if (res.status === 429) continue;
       if (!res.ok) continue;
 
       const data = await res.json();
-      let cleaned = data?.choices?.[0]?.message?.content?.trim() || '';
-      // Strip accidental wrapping quotes if model added them
+      const rawOut = data?.choices?.[0]?.message?.content?.trim() || '';
+      if (!rawOut) continue;
+
+      let cleaned = '';
+      let uncertain = [];
+      try {
+        const parsed = JSON.parse(rawOut);
+        cleaned = String(parsed.text || '').trim();
+        if (Array.isArray(parsed.uncertain)) {
+          uncertain = parsed.uncertain
+            .filter(u => u && u.word && Array.isArray(u.alts) && u.alts.length > 0)
+            .slice(0, 3);
+        }
+      } catch (_) {
+        cleaned = rawOut;
+      }
+
       if ((cleaned.startsWith('"') && cleaned.endsWith('"')) && !rawText.startsWith('"')) {
         cleaned = cleaned.slice(1, -1).trim();
       }
-      // Safety guard: never return empty or runaway hallucination (> 2.8x input + 80 chars)
       if (!cleaned || cleaned.length > rawText.length * 2.8 + 80) {
-        return rawText;
+        return { text: rawText, uncertain: [] };
       }
-      return cleaned;
+      return { text: cleaned, uncertain };
     } catch (_) {
       continue;
     }
   }
 
-  return rawText;
+  return { text: rawText, uncertain: [] };
 }
 
 // ==================== FULL DICTATION PIPELINE ====================
@@ -367,14 +386,17 @@ async function processFinalTranscript({ rawText, alternatives = [], lowConfWords
   const memResult = Engine.applyAccentMemory(working, settings.accentRules, settings.personalWords);
   working = memResult.text;
 
-  // 3. Apply Context-Aware AI Proofreader (if Groq key is present & proofread/ESL rescue enabled)
+  // 3. Apply Context-Aware AI Proofreader + Unsure Word Detector (if Groq key is present)
   const useAiBrain = Boolean(settings.groqApiKey && settings.groqApiKey.trim()) &&
     (settings.aiProofreadEnabled || settings.eslRescueEnabled);
 
   let aiPolished = false;
+  let aiUncertain = [];
   if (useAiBrain) {
     const before = working;
-    working = await proofreadWithGroq(working, settings, activeSession.pageContext);
+    const aiRes = await proofreadWithGroq(working, settings, activeSession.pageContext);
+    working = aiRes.text || working;
+    aiUncertain = aiRes.uncertain || [];
     // Re-apply explicit personal accent rules after AI so user's exact overrides always win!
     working = Engine.applyAccentMemory(working, settings.accentRules, settings.personalWords).text;
     aiPolished = working !== before;
@@ -382,10 +404,10 @@ async function processFinalTranscript({ rawText, alternatives = [], lowConfWords
     working = Engine.localCleanText(working, settings.aiMode);
   }
 
-  // 4. Build smart 1-tap alternate word suggestions for the top bar
-  const suggestions = Engine.buildWordSuggestions(working, alternatives, settings.personalWords);
+  // 4. Build smart 1-tap alternate word suggestions (AI uncertain + recognizer alts + local ESL sound-alikes)
+  const suggestions = Engine.buildWordSuggestions(working, alternatives, settings.personalWords, aiUncertain);
 
-  // 5. Save to Rolling Dictation History Vault (never lose what you spoke!)
+  // 5. Save to 250-Item Rolling Dictation History Vault (never lose what you spoke!)
   const entry = {
     id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
     text: working,
@@ -395,7 +417,7 @@ async function processFinalTranscript({ rawText, alternatives = [], lowConfWords
     aiPolished,
     ts: Date.now()
   };
-  const nextHistory = [entry, ...(settings.history || [])].slice(0, 50);
+  const nextHistory = [entry, ...(settings.history || [])].slice(0, 250);
   await chrome.storage.local.set({ voxkey_settings: { ...settings, history: nextHistory } });
 
   // 6. Send clean text straight to the active tab or popup scratchpad
@@ -407,6 +429,7 @@ async function processFinalTranscript({ rawText, alternatives = [], lowConfWords
     aiPolished,
     replacements: memResult.replacements,
     suggestions,
+    uncertain: aiUncertain,
     lowConfWords,
     historyEntry: entry
   });
@@ -658,8 +681,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           sendResponse({ ok: false, message: 'Add a free Groq key in Settings to AI-polish text.' });
           return;
         }
-        const polished = await proofreadWithGroq(msg.text || '', { ...settings, aiMode: msg.mode || 'polish' }, '');
-        sendResponse({ ok: true, text: polished });
+        const aiRes = await proofreadWithGroq(msg.text || '', { ...settings, aiMode: msg.mode || 'polish' }, '');
+        sendResponse({ ok: true, text: aiRes.text || msg.text || '' });
+        return;
+      }
+
+      if (msg.type === 'CLEAR_HISTORY') {
+        const next = await saveSettings({ history: [] });
+        sendResponse({ ok: true, settings: sanitizeForContent(next) });
         return;
       }
 

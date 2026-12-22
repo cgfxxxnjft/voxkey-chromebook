@@ -30,6 +30,7 @@
     $('voice-cmds').checked = Boolean(settings.voiceCommandsEnabled);
     $('dock-mode').value = settings.dockMode || 'docked';
     $('key-size').value = settings.keySize || 'medium';
+    $('auto-lift').checked = settings.autoLiftPage !== false;
     $('show-pill').checked = Boolean(settings.showLauncherPill);
     $('auto-open').checked = Boolean(settings.autoOpenOnFocus);
 
@@ -208,7 +209,7 @@
   });
 
   // Auto-save on toggle/dropdown change so user never forgets to click Save!
-  ['engine-select', 'mode-select', 'silence-sec', 'ai-proofread', 'esl-rescue', 'voice-cmds', 'dock-mode', 'key-size', 'show-pill', 'auto-open']
+  ['engine-select', 'mode-select', 'silence-sec', 'ai-proofread', 'esl-rescue', 'voice-cmds', 'dock-mode', 'key-size', 'auto-lift', 'show-pill', 'auto-open']
     .forEach((id) => $(id).addEventListener('change', collectAndSaveAll));
 
   $('sync-brain-btn').addEventListener('click', async () => {

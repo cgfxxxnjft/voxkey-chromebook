@@ -6,7 +6,7 @@
   <style>
     * { box-sizing: border-box; }
     body {
-      margin: 0; width: 350px; background: #0f172a; color: #f1f5f9;
+      margin: 0; width: 360px; background: #0f172a; color: #f1f5f9;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       padding: 14px;
     }
@@ -18,6 +18,30 @@
       font-size: 11px; font-weight: 600; padding: 3px 8px; border-radius: 999px;
       background: rgba(59, 130, 246, 0.2); color: #93c5fd; border: 1px solid rgba(96, 165, 250, 0.35);
     }
+    .badge.pro {
+      background: rgba(16, 185, 129, 0.2); color: #6ee7b7; border-color: rgba(52, 211, 153, 0.45);
+    }
+    .quick-key {
+      background: rgba(37, 99, 235, 0.14); border: 1px solid rgba(96, 165, 250, 0.45);
+      border-radius: 11px; padding: 10px; margin-bottom: 10px;
+    }
+    .quick-key.hidden { display: none; }
+    .qk-title { font-size: 12px; font-weight: 700; color: #bfdbfe; margin-bottom: 6px; }
+    .qk-row { display: flex; gap: 6px; }
+    .qk-input {
+      flex: 1; background: #0b1120; color: #fff; border: 1px solid rgba(148, 163, 184, 0.32);
+      border-radius: 8px; padding: 7px 9px; font-size: 12.5px; outline: none;
+    }
+    .qk-input:focus { border-color: #60a5fa; }
+    .qk-btn {
+      appearance: none; border: none; background: #10b981; color: #052e16;
+      border-radius: 8px; padding: 7px 11px; font-size: 12px; font-weight: 800; cursor: pointer; white-space: nowrap;
+    }
+    .qk-btn:hover { filter: brightness(1.08); }
+    .qk-msg { font-size: 11.5px; margin-top: 5px; min-height: 14px; color: #94a3b8; }
+    .qk-msg.ok { color: #34d399; }
+    .qk-msg.err { color: #fca5a5; }
+
     .main-btn {
       width: 100%; appearance: none; border: none; border-radius: 10px; padding: 11px 14px;
       background: linear-gradient(135deg, #2563eb, #4f46e5); color: #fff;
@@ -31,7 +55,7 @@
     }
     .card-title { font-size: 12px; font-weight: 700; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.4px; margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center; }
     textarea {
-      width: 100%; height: 84px; resize: vertical; background: #0f172a; color: #f8fafc;
+      width: 100%; height: 80px; resize: vertical; background: #0f172a; color: #f8fafc;
       border: 1px solid rgba(148, 163, 184, 0.28); border-radius: 8px; padding: 8px;
       font-family: inherit; font-size: 13.5px; outline: none;
     }
@@ -57,7 +81,17 @@
       <img src="icons/icon48.png" alt="" />
       <span class="brand-title">VoxKey AI</span>
     </div>
-    <span id="engine-badge" class="badge">Instant Free</span>
+    <span id="engine-badge" class="badge">Browser Mic</span>
+  </div>
+
+  <!-- 1-Click Quick Groq Key Activation (Auto-hides once activated!) -->
+  <div id="quick-key-card" class="quick-key hidden">
+    <div class="qk-title">⚡ Quick Activate Groq Whisper AI + Accent Brain</div>
+    <div class="qk-row">
+      <input id="qk-input" class="qk-input" type="password" placeholder="Paste gsk_... key once (saved forever)" autocomplete="off" />
+      <button id="qk-save" class="qk-btn" type="button">Activate</button>
+    </div>
+    <div id="qk-msg" class="qk-msg">Saved locally on your Chromebook only.</div>
   </div>
 
   <button id="toggle-kb" class="main-btn" type="button">⌨️ Show / Hide On-Screen Keyboard</button>
@@ -73,12 +107,12 @@
       <button id="copy-btn" class="btn" type="button">📋 Copy</button>
       <button id="clear-btn" class="btn" type="button" style="flex:0.5;">Clear</button>
     </div>
-    <div id="popup-status" class="hint">Shortcuts: Alt+Shift+K (Keyboard) · Alt+Shift+V (Voice)</div>
+    <div id="popup-status" class="hint">Shortcuts: Alt+Shift+K (Keyboard) · Alt+Shift+V (Mini Voice)</div>
   </div>
 
   <div class="footer">
     <button id="mic-setup-btn" class="btn" type="button">🎙️ Mic Setup</button>
-    <button id="options-btn" class="btn" type="button">⚙️ Settings & AI Keys</button>
+    <button id="options-btn" class="btn" type="button">⚙️ Settings &amp; AI Keys</button>
   </div>
 
   <script src="popup.js"></script>

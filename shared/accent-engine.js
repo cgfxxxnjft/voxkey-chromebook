@@ -19,11 +19,12 @@
     // Recognition language code
     speechLang: 'en-US',
     // Hands-free auto-stop on silence in Groq Burst mode (seconds, 0 = manual tap to stop)
-    autoStopSilenceSec: 2.2,
+    autoStopSilenceSec: 3.2,
     // Voice editing commands ("new line", "delete last sentence", "scratch that")
     voiceCommandsEnabled: true,
     // Keyboard UI preferences
     dockMode: 'docked', // 'docked' | 'floating'
+    autoLiftPage: true, // lifts bottom chat boxes (Antigravity, Gemini, ChatGPT) above docked keyboard
     autoOpenOnFocus: false, // keep subtle floating button unless user turns on auto-open
     showLauncherPill: true,
     keySize: 'medium', // 'compact' | 'medium' | 'large'
@@ -36,7 +37,10 @@
       'Chromebook',
       'Antigravity',
       'TradingView',
-      'VoxKey'
+      'Gemini',
+      'VoxKey',
+      'Vault',
+      'pivot'
     ],
     // Self-learning accent correction map: [{ wrong: 'axe scent', right: 'accent', count: 1 }]
     accentRules: [],
@@ -47,7 +51,7 @@
       { label: 'On it', text: 'Got it, working on this right now.' },
       { label: 'Follow up', text: 'Just following up on this whenever you get a chance.' }
     ],
-    // Rolling dictation history vault (latest 50 items)
+    // Rolling dictation history vault (latest 250 items!)
     history: [],
     // Track whether mic permission setup was completed
     micPermissionGranted: false
@@ -239,44 +243,148 @@
     return result;
   }
 
+  // Common ESL / accent sound-alike confusion pairs so local unsure-word suggestions help immediately
+  const COMMON_CONFUSIONS = {
+    payment: ['pivot', 'pavement'],
+    pavement: ['pivot', 'payment'],
+    wall: ['Vault', 'well', 'call'],
+    volt: ['Vault', 'vote'],
+    fault: ['Vault'],
+    wick: ['week', 'weak'],
+    week: ['wick', 'weak'],
+    bar: ['bear', 'buy'],
+    bear: ['bar', 'pair'],
+    bull: ['pull', 'full'],
+    pull: ['bull', 'pool'],
+    box: ['bucks', 'blocks'],
+    short: ['chart', 'shirt'],
+    chart: ['short', 'chat'],
+    live: ['leave', 'life'],
+    leave: ['live', 'leaf'],
+    price: ['prize', 'press'],
+    sell: ['cell', 'sale'],
+    buy: ['by', 'bye'],
+    candle: ['handle', 'cancel'],
+    edge: ['age', 'each'],
+    accent: ['axe scent', 'ascent'],
+    scent: ['accent', 'sent'],
+    sheet: ['shift', 'seat'],
+    still: ['steal', 'steel'],
+    feel: ['fill', 'fell'],
+    fill: ['feel', 'full'],
+    back: ['bag', 'pack'],
+    pack: ['back', 'pick'],
+    test: ['text', 'taste'],
+    text: ['test', 'tax'],
+    right: ['write', 'ride'],
+    write: ['right', 'ride'],
+    here: ['hear', 'hair'],
+    hear: ['here', 'year']
+  };
+
+  function findAltsForWord(word, personalWords) {
+    const bare = String(word || '').replace(/^[^a-zA-Z0-9]+|[^a-zA-Z0-9]+$/g, '');
+    if (!bare) return [];
+    const lower = bare.toLowerCase();
+    const out = [];
+    const seen = new Set([lower]);
+
+    if (COMMON_CONFUSIONS[lower]) {
+      for (const c of COMMON_CONFUSIONS[lower]) {
+        if (!seen.has(c.toLowerCase())) {
+          seen.add(c.toLowerCase());
+          out.push(c);
+        }
+      }
+    }
+
+    const pKey = phoneticKey(bare);
+    for (const pw of [...(personalWords || []), ...COMMON_WORDS]) {
+      const clean = String(pw || '').trim();
+      if (!clean || seen.has(clean.toLowerCase())) continue;
+      if (pKey && phoneticKey(clean) === pKey) {
+        seen.add(clean.toLowerCase());
+        out.push(clean);
+      }
+      if (out.length >= 5) break;
+    }
+
+    return out.slice(0, 5);
+  }
+
   /**
-   * Find smart alternative words for a spoken phrase (combines recognizer alternatives + personal word bank phonetic matches)
+   * Find smart alternative words for a spoken phrase:
+   * 1. AI-flagged uncertain words (highest priority!)
+   * 2. Recognizer alternate hypotheses (from Web Speech API)
+   * 3. Phonetic & sound-alike matches against Personal Word Bank + common ESL confusions
    */
-  function buildWordSuggestions(finalText, rawAlternatives, personalWords) {
+  function buildWordSuggestions(finalText, rawAlternatives, personalWords, aiUncertain = []) {
     const chips = [];
     const seen = new Set([finalText.trim().toLowerCase()]);
 
-    // 1. Recognizer alternate hypotheses (from Web Speech API or low-confidence diffs)
+    // 1. AI Context Brain uncertain words (e.g., payment -> [pivot, pavement])
+    for (const item of (aiUncertain || [])) {
+      const wrong = String(item && item.word || '').trim();
+      const alts = Array.isArray(item && item.alts) ? item.alts : [];
+      if (!wrong) continue;
+      for (const alt of alts.slice(0, 2)) {
+        const right = String(alt || '').trim();
+        if (!right || right.toLowerCase() === wrong.toLowerCase()) continue;
+        const key = `${wrong.toLowerCase()}->${right.toLowerCase()}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          chips.push({ kind: 'uncertain', label: `${wrong} → ${right}?`, wrong, right });
+        }
+      }
+    }
+
+    // 2. Recognizer alternate hypotheses (from Web Speech API)
     for (const alt of (rawAlternatives || [])) {
       const t = String(alt || '').trim();
       if (t && !seen.has(t.toLowerCase())) {
         seen.add(t.toLowerCase());
         chips.push({ kind: 'phrase', label: t, wrong: finalText.trim(), right: t });
       }
-      if (chips.length >= 3) break;
+      if (chips.length >= 5) break;
     }
 
-    // 2. Phonetic matches against user's Personal Word Bank for individual words in finalText
+    // 3. Phonetic matches against user's Personal Word Bank + common ESL sound-alike pairs
     const words = finalText.trim().split(/\s+/);
     const personalList = (personalWords || []).filter(Boolean);
     for (const w of words) {
       const bare = w.replace(/^[^a-zA-Z0-9]+|[^a-zA-Z0-9]+$/g, '');
       if (bare.length < 3) continue;
+      const lower = bare.toLowerCase();
       const pKey = phoneticKey(bare);
+
       for (const pw of personalList) {
-        if (pw.toLowerCase() === bare.toLowerCase()) continue;
+        if (pw.toLowerCase() === lower) continue;
         if (phoneticKey(pw) === pKey) {
-          const key = `${bare.toLowerCase()}->${pw.toLowerCase()}`;
+          const key = `${lower}->${pw.toLowerCase()}`;
           if (!seen.has(key)) {
             seen.add(key);
-            chips.push({ kind: 'word', label: `${bare} → ${pw}`, wrong: bare, right: pw });
+            chips.push({ kind: 'uncertain', label: `${bare} → ${pw}?`, wrong: bare, right: pw });
           }
         }
       }
-      if (chips.length >= 4) break;
+
+      if (COMMON_CONFUSIONS[lower]) {
+        for (const cand of COMMON_CONFUSIONS[lower]) {
+          // Prioritize candidates that are also in personalWords or top entry
+          const isPersonal = personalList.some(p => p.toLowerCase() === cand.toLowerCase());
+          if (!isPersonal && chips.length >= 3) continue;
+          const key = `${lower}->${cand.toLowerCase()}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            chips.push({ kind: 'uncertain', label: `${bare} → ${cand}?`, wrong: bare, right: cand });
+          }
+        }
+      }
+
+      if (chips.length >= 5) break;
     }
 
-    return chips.slice(0, 4);
+    return chips.slice(0, 5);
   }
 
   /**
@@ -286,13 +394,10 @@
     let s = String(text || '').trim();
     if (!s) return '';
     if (aiMode === 'clean' || aiMode === 'polish') {
-      // Remove filler hesitations like "um,", "uh,", "er,"
       s = s.replace(/\b(um+|uh+|er+|ah+)\b[,\s]*/gi, ' ');
-      // Collapse duplicate consecutive accidental words ("the the" -> "the")
       s = s.replace(/\b(\w+)\s+\1\b/gi, '$1');
       s = s.replace(/\s{2,}/g, ' ').trim();
     }
-    // Ensure standalone "i" is capitalized
     s = s.replace(/\bi\b/g, 'I').replace(/\bi'([a-z]+)/gi, "I'$1");
     return s;
   }
@@ -303,6 +408,7 @@
     applyAccentMemory,
     parseVoiceCommand,
     getPredictions,
+    findAltsForWord,
     buildWordSuggestions,
     localCleanText
   };

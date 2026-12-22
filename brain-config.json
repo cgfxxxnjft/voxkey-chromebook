@@ -1,6 +1,6 @@
 {
-  "configVersion": 1,
-  "latestExtensionVersion": "1.1.0",
+  "configVersion": 2,
+  "latestExtensionVersion": "1.2.0",
   "downloadUrl": "https://github.com/cgfxxxnjft/voxkey-chromebook/archive/refs/heads/main.zip",
   "groqWhisperModels": [
     "whisper-large-v3-turbo",
@@ -8,27 +8,29 @@
   ],
   "groqChatModels": [
     {
-      "id": "openai/gpt-oss-20b",
+      "id": "qwen/qwen3.8-27b",
       "extra": {
-        "reasoning_effort": "low",
-        "include_reasoning": false
+        "reasoning_effort": "none",
+        "max_completion_tokens": 450
       }
     },
     {
       "id": "openai/gpt-oss-120b",
       "extra": {
         "reasoning_effort": "low",
-        "include_reasoning": false
+        "include_reasoning": false,
+        "max_completion_tokens": 1400
       }
     },
     {
-      "id": "qwen/qwen3.8-27b",
+      "id": "openai/gpt-oss-20b",
       "extra": {
-        "reasoning_effort": "none",
-        "include_reasoning": false
+        "reasoning_effort": "low",
+        "include_reasoning": false,
+        "max_completion_tokens": 1400
       }
     }
   ],
   "deepgramModel": "nova-3",
-  "notes": "Live-syncable AI Brain config. Clicking 'Sync AI Brain' in VoxKey Settings updates models and accent prompts without reinstalling the extension."
+  "notes": "v1.2.0: qwen3.8-27b primary (400ms JSON unsure-word detection), gpt-oss fallbacks with safe token headroom."
 }
