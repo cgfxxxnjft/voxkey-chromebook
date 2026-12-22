@@ -188,7 +188,7 @@ function base64ToUint8(base64) {
   return out;
 }
 
-async function transcribeWithGroq(wavBase64, settings, pageContext) {
+async function transcribeWithGroq(wavBase64, settings, _pageContext) {
   const apiKey = (settings.groqApiKey || '').trim();
   if (!apiKey) throw new Error('Groq API key is missing.');
 
@@ -198,19 +198,9 @@ async function transcribeWithGroq(wavBase64, settings, pageContext) {
     ? brainCfg.groqWhisperModels
     : DEFAULT_BRAIN_CONFIG.groqWhisperModels;
 
-  // Build smart Whisper prompt with Personal Word Bank + Accent targets + recent text context
-  const vocabHints = new Set();
-  for (const w of (settings.personalWords || []).slice(0, 35)) vocabHints.add(String(w).trim());
-  for (const r of (settings.accentRules || []).slice(0, 20)) {
-    if (r && r.right) vocabHints.add(String(r.right).trim());
-  }
-  const vocabStr = Array.from(vocabHints).filter(Boolean).join(', ');
-  const ctxTail = String(pageContext || '').trim().slice(-140);
-  let prompt = '';
-  if (vocabStr) prompt += `Vocabulary: ${vocabStr}. `;
-  if (ctxTail) prompt += `Previous text: ${ctxTail}`;
-  prompt = prompt.slice(0, 420);
-
+  // CRITICAL: Do NOT inject "Vocabulary: ..." or "Previous text: ..." labels into Whisper's prompt!
+  // Whisper treats `prompt` as spoken transcript text and will hallucinate words like "Vocabulary..."
+  // during quiet pauses. Our Context AI Brain handles Personal Word Bank & context cleanly afterward.
   let lastErr = null;
   for (const model of models) {
     const form = new FormData();
@@ -218,7 +208,6 @@ async function transcribeWithGroq(wavBase64, settings, pageContext) {
     form.append('model', model);
     form.append('temperature', '0');
     form.append('response_format', 'verbose_json');
-    if (prompt) form.append('prompt', prompt);
     if (!settings.eslRescueEnabled) {
       form.append('language', 'en');
     }
@@ -239,26 +228,44 @@ async function transcribeWithGroq(wavBase64, settings, pageContext) {
     }
 
     const data = await res.json();
-    const text = (data.text || '').trim();
-    if (isWhisperHallucination(text, data)) {
+    const cleanedText = extractCleanWhisperText(data);
+    if (!cleanedText) {
       return { text: '', model };
     }
-    return { text, model };
+    return { text: cleanedText, model };
   }
 
-  throw lastErr || new Error('Groq Whisper rate limit reached. Try again in a moment or switch to Built-In Instant Mode.');
+  throw lastErr || new Error('Groq Whisper rate limit reached. Try again in a moment or switch to Browser Mic.');
 }
 
-function isWhisperHallucination(text, data) {
-  if (!text) return true;
+function extractCleanWhisperText(data) {
+  const junk = new Set([
+    'thank you', 'thanks', 'thank you for watching', 'thanks for watching',
+    'subtitles by', 'amaraorg', 'subscribe', 'you', 'bye', 'mbc'
+  ]);
+
   const segments = data && Array.isArray(data.segments) ? data.segments : [];
+  let text = '';
+
   if (segments.length > 0) {
-    const avgNoSpeech = segments.reduce((acc, s) => acc + (s.no_speech_prob || 0), 0) / segments.length;
-    if (avgNoSpeech > 0.85 && text.length < 30) return true;
+    const goodSegments = segments.filter((s) => {
+      const noSpeech = typeof s.no_speech_prob === 'number' ? s.no_speech_prob : 0;
+      const avgLogProb = typeof s.avg_logprob === 'number' ? s.avg_logprob : 0;
+      const compRatio = typeof s.compression_ratio === 'number' ? s.compression_ratio : 1;
+      if (noSpeech > 0.65) return false;
+      if (avgLogProb < -1.15 && noSpeech > 0.35) return false;
+      if (compRatio > 2.4) return false;
+      return true;
+    });
+    text = goodSegments.map(s => String(s.text || '').trim()).filter(Boolean).join(' ').trim();
+  } else {
+    text = String((data && data.text) || '').trim();
   }
-  const lower = text.toLowerCase().replace(/[.!?,]/g, '').trim();
-  const junk = ['thank you for watching', 'thanks for watching', 'subtitles by', 'amaraorg', 'subscribe'];
-  return junk.includes(lower);
+
+  if (!text) return '';
+  const norm = text.toLowerCase().replace(/[.!?,]/g, '').trim();
+  if (junk.has(norm)) return '';
+  return text;
 }
 
 // ==================== GROQ CONTEXT-AWARE AI PROOFREADER + UNSURE WORD DETECTOR ====================

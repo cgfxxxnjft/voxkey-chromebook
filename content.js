@@ -859,12 +859,19 @@
   }
 
   async function togglePauseMode() {
-    const cur = Number(settings.autoStopSilenceSec || 0);
-    const next = cur === 0 ? 3.2 : 0;
+    const cur = Number(settings.autoStopSilenceSec ?? 1.1);
+    let next = 1.1;
+    if (cur > 0 && cur <= 1.3) next = 1.8;
+    else if (cur > 1.3) next = 0;
+    else next = 1.1;
+
     settings.autoStopSilenceSec = next;
     syncToolbarState();
     await sendBg({ type: 'UPDATE_SETTINGS', partial: { autoStopSilenceSec: next } });
-    showStatus(next === 0 ? 'Manual Mode — pause as long as you want, tap Mic to send!' : 'Auto-Send Mode — sends after 3.2s pause', 2600);
+    const msg = next === 0
+      ? '✋ Manual Mode — pause freely, tap Mic to insert instantly!'
+      : (next <= 1.2 ? '⚡ Fast Mode (1.1s) — inserts right after you stop talking!' : '⏱ Balanced Mode (1.8s pause)');
+    showStatus(msg, 2400);
   }
 
   function openMiniBar() {
@@ -1077,8 +1084,9 @@
     if (ui.launcher) {
       ui.launcher.classList.toggle('hidden', isOpen || !settings.showLauncherPill);
     }
-    const isManual = Number(settings.autoStopSilenceSec || 0) === 0;
-    const pauseLabel = isManual ? '✋ Manual' : `⏱ ${settings.autoStopSilenceSec}s`;
+    const sec = Number(settings.autoStopSilenceSec ?? 1.1);
+    const isManual = sec === 0;
+    const pauseLabel = isManual ? '✋ Manual' : (sec <= 1.2 ? `⚡ ${sec}s` : `⏱ ${sec}s`);
     if (ui.miniPauseBtn) {
       ui.miniPauseBtn.textContent = pauseLabel;
       ui.miniPauseBtn.classList.toggle('active', isManual);

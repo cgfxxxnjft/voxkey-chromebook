@@ -19,7 +19,7 @@
     // Recognition language code
     speechLang: 'en-US',
     // Hands-free auto-stop on silence in Groq Burst mode (seconds, 0 = manual tap to stop)
-    autoStopSilenceSec: 3.2,
+    autoStopSilenceSec: 1.1,
     // Voice editing commands ("new line", "delete last sentence", "scratch that")
     voiceCommandsEnabled: true,
     // Keyboard UI preferences

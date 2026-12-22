@@ -303,32 +303,47 @@
     silenceMs = 0;
     speechMs = 0;
 
-    const silenceLimitMs = Math.max(0, Number(config.autoStopSilenceSec || 0) * 1000);
+    const silenceLimitMs = Math.max(0, Number(config.autoStopSilenceSec ?? 1.1) * 1000);
     const maxChunkSamples = 16000 * 45; // safety cap 45 seconds per utterance
-    const vadThreshold = 0.015;
+    const vadThreshold = 0.022; // rejects fan hum / quiet room noise cleanly
+    const preSpeechRing = []; // keeps only last 400ms before speech starts (zero dead-air upload!)
 
     try {
       await initPcmCapture((int16Chunk, rms) => {
         if (activeMode !== 'groq') return;
 
+        levelEmitTick++;
+        emit('VOICE_LEVEL', { level: Math.min(1, rms * 7.5) });
+
+        if (!speechDetected) {
+          preSpeechRing.push(int16Chunk);
+          if (preSpeechRing.length > 4) preSpeechRing.shift();
+
+          if (rms >= vadThreshold) {
+            speechDetected = true;
+            silenceMs = 0;
+            speechMs = 100;
+            for (const c of preSpeechRing) {
+              pcmChunks.push(c);
+              totalPcmSamples += c.length;
+            }
+            preSpeechRing.length = 0;
+          }
+          return;
+        }
+
         pcmChunks.push(int16Chunk);
         totalPcmSamples += int16Chunk.length;
 
-        levelEmitTick++;
-        if (levelEmitTick % 1 === 0) {
-          emit('VOICE_LEVEL', { level: Math.min(1, rms * 7.5) });
-        }
-
         if (rms >= vadThreshold) {
-          speechDetected = true;
           silenceMs = 0;
           speechMs += 100;
-        } else if (speechDetected) {
+        } else {
           silenceMs += 100;
         }
 
-        // Auto-flush utterance on clean pause (hands-free continuous Whisper!) or 45s safety cap
-        const hitAutoPause = silenceLimitMs > 0 && speechDetected && speechMs >= 400 && silenceMs >= silenceLimitMs;
+        // Auto-flush utterance on snappy pause (default 1.1s!) or 45s safety cap
+        const hitAutoPause = silenceLimitMs > 0 && speechMs >= 300 && silenceMs >= silenceLimitMs;
         const hitMaxLen = totalPcmSamples >= maxChunkSamples;
 
         if (hitAutoPause || hitMaxLen) {
@@ -349,13 +364,14 @@
 
   function flushGroqBuffer(andStop) {
     const chunksToSend = pcmChunks;
+    const hadRealSpeech = speechDetected && speechMs >= 250;
     pcmChunks = [];
     totalPcmSamples = 0;
     speechDetected = false;
     silenceMs = 0;
     speechMs = 0;
 
-    if (chunksToSend.length > 0) {
+    if (hadRealSpeech && chunksToSend.length > 0) {
       const wavBytes = encodeWav16k(chunksToSend);
       if (wavBytes) {
         emit('VOICE_STATE', { state: 'processing', engine: 'groq' });
@@ -365,10 +381,9 @@
           keepListening: !andStop
         });
         return true;
-      } else if (andStop) {
-        emit('VOICE_STATE', { state: 'idle', engine: 'groq' });
       }
-    } else if (andStop) {
+    }
+    if (andStop) {
       emit('VOICE_STATE', { state: 'idle', engine: 'groq' });
     }
     return false;
